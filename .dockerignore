@@ -1,0 +1,9 @@
+.git
+.github
+win
+bin
+obj
+**/bin
+**/obj
+*.tar.gz
+*.exe

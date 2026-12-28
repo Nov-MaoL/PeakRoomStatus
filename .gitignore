@@ -1,0 +1,11 @@
+bin/
+obj/
+win/bin/
+win/obj/
+win/publish/
+win/Output/
+publish/
+.vs/
+*.user
+*.suo
+*.log

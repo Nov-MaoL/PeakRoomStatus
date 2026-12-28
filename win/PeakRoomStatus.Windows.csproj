@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>PeakRoomStatus</AssemblyName>
+    <RootNamespace>PeakRoomStatus</RootNamespace>
+    <StartupObject>PeakRoomStatus.WindowsEntry</StartupObject>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <Version>1.0.0</Version>
+    <Product>PeakRoomStatus</Product>
+    <AssemblyTitle>PeakRoomStatus</AssemblyTitle>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 复用根目录下的全部跨平台源码（含 WebServer / 查码 / OneBot / MCP 等） -->
+    <Compile Include="..\*.cs" Link="src\%(Filename)%(Extension)" />
+    <PackageReference Include="SteamKit2" Version="3.5.0" />
+    <PackageReference Include="QRCoder" Version="1.10.0" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" />
+    <Reference Include="PhotonRealtime" HintPath="..\libs\PhotonRealtime.dll" Private="true" />
+    <Reference Include="Photon3Unity3D" HintPath="..\libs\Photon3Unity3D.dll" Private="true" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="..\libs\UnityEngine.CoreModule.dll" Private="true" />
+    <Reference Include="UnityEngine" HintPath="..\libs\UnityEngine.dll" Private="true" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\steam_appid.txt" Link="steam_appid.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\wwwroot\**\*" Link="wwwroot\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
