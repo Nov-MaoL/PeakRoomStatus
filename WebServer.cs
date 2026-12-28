@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -36,6 +36,31 @@ namespace PeakRoomStatus
     internal static class WebServer
     {
         private static readonly object Gate = new();
+
+        // 管理员登录失败限流（全局：1 分钟内最多 5 次失败）
+        private static readonly object LoginThrottleLock = new();
+        private static readonly Queue<DateTime> LoginFailures = new();
+
+        private static bool LoginThrottled()
+        {
+            lock (LoginThrottleLock)
+            {
+                var now = DateTime.UtcNow;
+                while (LoginFailures.Count > 0 && now - LoginFailures.Peek() > TimeSpan.FromMinutes(1))
+                    LoginFailures.Dequeue();
+                return LoginFailures.Count >= 5;
+            }
+        }
+
+        private static void NoteLoginFailure()
+        {
+            lock (LoginThrottleLock) LoginFailures.Enqueue(DateTime.UtcNow);
+        }
+
+        private static void ClearLoginFailures()
+        {
+            lock (LoginThrottleLock) LoginFailures.Clear();
+        }
         private static WebAuthState _state = WebAuthState.Idle;
         private static string _message = "尚未登录";
         private static string _email = "";
@@ -113,7 +138,7 @@ namespace PeakRoomStatus
                 bool validApiKey = false;
                 if (!isPublic && !adminSession)
                 {
-                    // 脚本调用：带有效 API 密钥（X-API-Key / Bearer）可免管理员 Cookie；密钥不正确一律拒绝
+                    // 脚本调用：有效 API 密钥（X-API-Key / Bearer）只能用于查码接口 /check；配置类接口必须管理员登录
                     string? apiKey = ApiKeyStore.Extract(req);
                     validApiKey = ApiKeyStore.Validate(apiKey);
                     if (!validApiKey)
@@ -125,6 +150,16 @@ namespace PeakRoomStatus
                                 : "API 密钥无效",
                             needAdmin = true,
                             badKey = apiKey != null
+                        });
+                        return;
+                    }
+                    if (path != "/check")
+                    {
+                        await WriteJsonAsync(ctx, new
+                        {
+                            error = "该接口需要管理员登录（API 密钥仅可用于 /check 与 /mcp）",
+                            needAdmin = true,
+                            badKey = false
                         });
                         return;
                     }
@@ -844,9 +879,9 @@ namespace PeakRoomStatus
                     await WriteJsonAsync(ctx, new { error = "管理员密码已设置，请直接登录" });
                     return;
                 }
-                if (password.Length < 6)
+                if (password.Length < 6 || password.Length > 100)
                 {
-                    await WriteJsonAsync(ctx, new { error = "管理员密码至少 6 位" });
+                    await WriteJsonAsync(ctx, new { error = "管理员密码长度需在 6~100 之间" });
                     return;
                 }
                 if (!AdminAuth.Setup(password))
@@ -873,11 +908,23 @@ namespace PeakRoomStatus
                     await WriteJsonAsync(ctx, new { error = "尚未设置管理员密码，请先设置" });
                     return;
                 }
-                if (!AdminAuth.Verify(password))
+                if (password.Length > 256)
                 {
                     await WriteJsonAsync(ctx, new { error = "管理员密码错误" });
                     return;
                 }
+                if (LoginThrottled())
+                {
+                    await WriteJsonAsync(ctx, new { error = "登录尝试过于频繁，请稍后再试" });
+                    return;
+                }
+                if (!AdminAuth.Verify(password))
+                {
+                    NoteLoginFailure();
+                    await WriteJsonAsync(ctx, new { error = "管理员密码错误" });
+                    return;
+                }
+                ClearLoginFailures();
                 string token = AdminAuth.CreateSession();
                 SetAdminCookie(ctx, token);
                 await WriteJsonAsync(ctx, new { initialized = true, loggedIn = true });
@@ -1211,6 +1258,8 @@ namespace PeakRoomStatus
 
         // ---------- 基础 IO ----------
 
+        private const int MaxFormBodyChars = 256 * 1024;   // 请求体上限，防内存 DoS
+
         private static async Task<Dictionary<string, string>> ReadFormAsync(HttpListenerContext ctx)
         {
             var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -1218,7 +1267,15 @@ namespace PeakRoomStatus
             if (ctx.Request.HasEntityBody)
             {
                 using var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding ?? Encoding.UTF8);
-                body = await sr.ReadToEndAsync();
+                var sb = new StringBuilder();
+                var buf = new char[8192];
+                int n;
+                while ((n = await sr.ReadAsync(buf, 0, buf.Length)) > 0)
+                {
+                    if (sb.Length + n > MaxFormBodyChars) throw new Exception("请求体过大");
+                    sb.Append(buf, 0, n);
+                }
+                body = sb.ToString();
             }
 
             string contentType = ctx.Request.ContentType ?? "";

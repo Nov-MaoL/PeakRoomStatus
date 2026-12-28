@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -24,6 +24,9 @@
   <ItemGroup>
     <None Include="steam_appid.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="wwwroot/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- Windows 桌面壳工程（win/）不参与跨平台/容器构建 -->
+    <Compile Remove="win/**/*.cs" />
+    <None Remove="win/**/*" />
   </ItemGroup>
 
 </Project>

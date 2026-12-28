@@ -1,4 +1,4 @@
-# PeakRoomStatus · 开发/运维笔记（原 README）
+﻿# PeakRoomStatus · 开发/运维笔记（原 README）
 
 > 这是原先的内部详细笔记，留给开发/运维自查用；对外介绍见 `README.md`。
 
@@ -126,6 +126,7 @@ docker exec rc-web dotnet PeakRoomStatus.dll --create P9TEST99 20
   ```
   Node：`crypto.publicEncrypt({ key: crypto.createPublicKey(pem), padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, buf)`，输出 `'enc:' + base64` 即可
 - **重置管理员密码**：停掉容器删除 `/data/admin.json` 后重启，会重新进入首次设置流程；管理员会话在内存里，重启容器后需要重新登录
+- **防爆破/防刷**：管理员登录失败 1 分钟内最多 5 次（超了返回 `登录尝试过于频繁，请稍后再试`）；表单请求体上限 256KB、`/mcp` 请求体上限 256KB（超出 413/报错）；管理员密码长度限 6~100
 - 注意：无 TLS 时的 RSA 前端加密只能防止抓包/日志看到明文输入，不能防止中间人替换公钥；MCP `/mcp` 与 OneBot 侧消息处理不走管理员登录
 
 ## 认证链路（要点）
@@ -163,7 +164,7 @@ PEAK 更新后核对：`PEAK_Data/Managed/PhotonUnityNetworking.dll` 里的 PUN 
 - 自动生成 48 位随机密钥，持久化到 `/data/apikey.txt`（0600，`ROOMCHECK_APIKEY_FILE` 可覆盖）；管理员登录后页面「API 密钥（MCP / 脚本）」卡片可**查看 / 复制 / 重置**（`GET /api/apikey`、`POST /api/apikey/reset`，都要求管理员 Cookie；重置后旧密钥立即失效）
 - 携带方式：请求头 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`
 - **MCP `/mcp`**：开启后必须带有效密钥，否则 **401** `需要有效的 API 密钥（请求头 X-API-Key 或 Authorization: Bearer）`
-- **其它受保护接口**（`/check`、`/api/*` 等）：管理员 Cookie **或**有效 API 密钥二选一；密钥不正确返回 `{"error":"API 密钥无效","badKey":true}`，没有凭据返回 `需要管理员登录或有效的 API 密钥`；校验发生在进入查码队列之前（无效请求不消耗队列/Steam/Photon 资源）
+- **其它受保护接口**（`/api/*` 配置类接口）：**只接受管理员 Cookie**；有效 API 密钥只能用于 `/check` 与 `/mcp`（密钥拿去调配置接口会返回 `该接口需要管理员登录`）。密钥不正确返回 `{"error":"API 密钥无效","badKey":true}`，没有凭据返回 `需要管理员登录或有效的 API 密钥`；校验发生在进入查码队列之前（无效请求不消耗队列/Steam/Photon 资源）
 - `GET /api/crypto`、`GET /`、`/pico.min.css` 仍公开（脚本需要先取公钥才能加密）
 
 ## MCP 服务（POST /mcp）

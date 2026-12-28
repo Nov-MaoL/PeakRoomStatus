@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -47,9 +47,25 @@ namespace PeakRoomStatus
                 return;
             }
 
+            const int MaxBodyChars = 256 * 1024;
             string body;
             using (var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding ?? Encoding.UTF8))
-                body = await sr.ReadToEndAsync();
+            {
+                var sb = new StringBuilder();
+                var buf = new char[8192];
+                int n;
+                while ((n = await sr.ReadAsync(buf, 0, buf.Length)) > 0)
+                {
+                    if (sb.Length + n > MaxBodyChars)
+                    {
+                        ctx.Response.StatusCode = 413;
+                        await WriteBytesAsync(ctx, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("Request Entity Too Large"));
+                        return;
+                    }
+                    sb.Append(buf, 0, n);
+                }
+                body = sb.ToString();
+            }
 
             JsonDocument doc;
             try { doc = JsonDocument.Parse(body); }
