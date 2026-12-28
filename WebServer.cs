@@ -196,6 +196,11 @@ namespace PeakRoomStatus
                 {
                     await HandleOneBotAsync(ctx);
                 }
+                else if (path == "/api/onebot/reset_token" && req.HttpMethod == "POST")
+                {
+                    OneBotBridge.ResetReverseToken();
+                    await WriteJsonAsync(ctx, OneBotBridge.GetState());
+                }
                 else if (path == "/api/mcp" && (req.HttpMethod == "GET" || req.HttpMethod == "POST"))
                 {
                     await HandleMcpConfigAsync(ctx);
@@ -211,6 +216,10 @@ namespace PeakRoomStatus
                 else if (path == "/api/replies" && (req.HttpMethod == "GET" || req.HttpMethod == "POST"))
                 {
                     await HandleRepliesAsync(ctx);
+                }
+                else if (path == "/api/translations" && (req.HttpMethod == "GET" || req.HttpMethod == "POST"))
+                {
+                    await HandleTranslationsAsync(ctx);
                 }
                 else if (path == "/api/apikey" && req.HttpMethod == "GET")
                 {
@@ -771,6 +780,13 @@ namespace PeakRoomStatus
                 full = result.Full,
                 maxPlayers = result.MaxPlayers,
                 account = result.AccountName,
+                ascent = result.HasAscent ? (int?)result.Ascent : null,
+                customRun = result.HasRunSettings ? (bool?)result.RunSettingsCustom : null,
+                map = result.HasMap ? result.MapName : null,
+                scene = result.HasScene ? result.SceneName : null,
+                rotationIndex = result.HasRotation ? (int?)result.RotationIndex : null,
+                biomes = result.HasRotation ? result.Biomes : null,
+                variants = result.HasRotation ? result.BiomeVariants : null,
             });
         }
 
@@ -797,6 +813,12 @@ namespace PeakRoomStatus
                 await WriteJsonAsync(ctx, new { error = derr });
                 return;
             }
+            if (!TryField(form, "reverseEnabled", out string revEn, out derr) ||
+                !TryField(form, "reversePort", out string revPortRaw, out derr))
+            {
+                await WriteJsonAsync(ctx, new { error = derr });
+                return;
+            }
             url = url.Trim();
             token = token.Trim();
             clear = clear.Trim();
@@ -811,8 +833,21 @@ namespace PeakRoomStatus
                     return;
                 }
             }
+            bool? reverseEnabled = null;
+            if (!string.IsNullOrWhiteSpace(revEn))
+                reverseEnabled = revEn.Trim() == "1" || revEn.Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+            int? reversePort = null;
+            if (!string.IsNullOrWhiteSpace(revPortRaw))
+            {
+                if (!int.TryParse(revPortRaw.Trim(), out int port) || port < 1 || port > 65535)
+                {
+                    await WriteJsonAsync(ctx, new { error = "反向 WS 端口应为 1~65535" });
+                    return;
+                }
+                reversePort = port;
+            }
 
-            OneBotBridge.UpdateConfig(url, token, clearToken);
+            OneBotBridge.UpdateConfig(url, token, clearToken, reverseEnabled, reversePort);
             await WriteJsonAsync(ctx, OneBotBridge.GetState());
         }
 
@@ -1268,6 +1303,34 @@ namespace PeakRoomStatus
                 return;
             }
             await WriteJsonAsync(ctx, RepliesJson());
+        }
+
+        // ---------- 英文参数人工翻译 ----------
+
+        private static async Task HandleTranslationsAsync(HttpListenerContext ctx)
+        {
+            if (ctx.Request.HttpMethod == "GET")
+            {
+                await WriteJsonAsync(ctx, new { text = Translations.ToText(), map = Translations.Snapshot() });
+                return;
+            }
+            var form = await ReadFormAsync(ctx);
+            if (!TryField(form, "text", out string text, out string err))
+            {
+                await WriteJsonAsync(ctx, new { error = err });
+                return;
+            }
+            if (text.Length > 20000)
+            {
+                await WriteJsonAsync(ctx, new { error = "翻译内容过长（最多 20000 字）" });
+                return;
+            }
+            if (!Translations.UpdateFromText(text))
+            {
+                await WriteJsonAsync(ctx, new { error = "保存翻译失败" });
+                return;
+            }
+            await WriteJsonAsync(ctx, new { text = Translations.ToText(), map = Translations.Snapshot() });
         }
 
         private static bool TryField(Dictionary<string, string> form, string name, out string value, out string error)

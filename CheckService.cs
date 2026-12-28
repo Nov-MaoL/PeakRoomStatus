@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,7 +25,27 @@ namespace PeakRoomStatus
         public string AccountId = "";
         public string AccountName = "";
 
+        // 入房时从主机 RPC 拿到的附加信息
+        public bool HasAscent;
+        public int Ascent = -1;
+        public bool HasRunSettings;
+        public bool RunSettingsCustom;
+        public bool HasMap;
+        public int MapSegment = -1;
+        public bool HasScene;
+        public string SceneName = "";
+        // 按场景名（Level_N）查 PeakAMap 轮替表得到的群系/变体
+        public bool HasRotation;
+        public int RotationIndex = -1;
+        public string[] Biomes = Array.Empty<string>();
+        public string[] BiomeVariants = Array.Empty<string>();
+
         public bool Alive => ExitCode == 0;
+
+        public string AscentText => PeakGameData.AscentText(HasAscent, Ascent);
+        public string DifficultyText => PeakGameData.DifficultyText(HasAscent, Ascent);
+        public string RunSettingsText => PeakGameData.RunSettingsText(HasRunSettings, RunSettingsCustom);
+        public string MapName => HasMap ? PeakGameData.SegmentName(MapSegment) : "";
 
         public string ToText()
         {
@@ -564,6 +585,9 @@ namespace PeakRoomStatus
                             continue;
                         }
 
+                        var rsInfo = outcome.HasRunSettings ? PeakGameData.ParseRunSettings(outcome.RunSettingsRaw) : null;
+                        bool inAirport = outcome.HasScene && string.Equals(outcome.SceneName, "Airport", StringComparison.OrdinalIgnoreCase);
+                        var rot = outcome.HasScene && !inAirport ? MapRotationTable.Lookup(outcome.SceneName) : null;
                         var result = new RoomCheckResult
                         {
                             Code = c,
@@ -577,8 +601,23 @@ namespace PeakRoomStatus
                             PhotonMs = photonMs,
                             TotalMs = swTotal.ElapsedMilliseconds,
                             AccountId = acct.Id,
-                            AccountName = acct.Name
+                            AccountName = acct.Name,
+                            // 机场（大厅）场景：难度/自定义难度/地图段都不输出
+                            HasAscent = outcome.HasAscent && !inAirport,
+                            Ascent = outcome.Ascent,
+                            HasRunSettings = !inAirport && rsInfo != null && rsInfo.Ok,
+                            RunSettingsCustom = !inAirport && rsInfo != null && rsInfo.Ok && rsInfo.IsCustom,
+                            HasMap = outcome.HasMap && !inAirport,
+                            MapSegment = outcome.MapSegment,
+                            HasScene = outcome.HasScene,
+                            SceneName = outcome.SceneName,
+                            HasRotation = rot != null,
+                            RotationIndex = rot != null ? MapRotationTable.IndexOfScene(outcome.SceneName) : -1,
+                            Biomes = rot?.Biomes.Select(MapRotationTable.BiomeName).ToArray() ?? Array.Empty<string>(),
+                            BiomeVariants = rot?.Variants ?? Array.Empty<string>()
                         };
+                        if (rot != null)
+                            result.Detail += "；轮替群系=" + string.Join("/", result.Biomes.Select(Translations.Translate));
 
                         if (result.ExitCode == 1) MarkDead(c);        // 不存在 / 已关闭 → 负缓存
                         else if (result.ExitCode == 0) ClearDeadCode(c); // 存活 → 撤销负缓存

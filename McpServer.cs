@@ -216,7 +216,14 @@ namespace PeakRoomStatus
                     ["detail"] = res.Detail,
                     ["players"] = res.PlayerCount,
                     ["full"] = res.Full,
-                    ["maxPlayers"] = res.MaxPlayers
+                    ["maxPlayers"] = res.MaxPlayers,
+                    ["ascent"] = res.HasAscent ? res.Ascent : (object?)null,
+                    ["customRun"] = res.HasRunSettings ? res.RunSettingsCustom : (object?)null,
+                    ["map"] = res.HasMap ? res.MapName : null,
+                    ["scene"] = res.HasScene ? res.SceneName : null,
+                    ["rotationIndex"] = res.HasRotation ? res.RotationIndex : (object?)null,
+                    ["biomes"] = res.HasRotation ? res.Biomes : null,
+                    ["variants"] = res.HasRotation ? res.BiomeVariants : null
                 },
                 ["isError"] = res.ExitCode >= 2
             });

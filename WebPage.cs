@@ -1,4 +1,4 @@
-﻿namespace PeakRoomStatus
+namespace PeakRoomStatus
 {
     /// <summary>内置 Web 页面（管理员设置/登录 + Steam 登录/二维码 + OneBot 配置 + 查码 + 查询限制）。</summary>
     internal static class WebPage
@@ -94,7 +94,8 @@
   .acct-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,.06); }
   .acct-info { flex: 1 1 100%; font-size: .8rem; color: #c7d2e0; }
   .acct-weight, .acct-priority { width: 90px !important; margin: 0 !important; }
-  #repliesSec input { font-size: .76rem !important; }
+  #repliesSec input, #repliesSec textarea { font-size: .76rem !important; }
+  #repliesSec textarea { min-height: 3.2em; resize: vertical; }
   #toast { position: fixed; right: 18px; bottom: 18px; z-index: 9999; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
   .toast-item { pointer-events: auto; background: rgba(20,23,31,.96); border: 1px solid rgba(255,255,255,.12); border-left: 3px solid #6366f1; border-radius: 10px; padding: 10px 14px; font-size: .82rem; color: #e2e8f0; box-shadow: 0 10px 30px rgba(0,0,0,.4); max-width: 360px; }
   .toast-item.err { border-left-color: #f87171; }
@@ -203,14 +204,23 @@
       <h2>OneBot 11 配置</h2>
       <form id="onebotForm">
         <div class="grid2">
-          <label>WebSocket 地址<input name="url" placeholder="ws://127.0.0.1:3001" autocomplete="off"></label>
-          <label>Access Token（可选）<input name="token" type="password" autocomplete="off" placeholder="未设置"></label>
+          <label>正向 WebSocket 地址（可选）<input name="url" placeholder="ws://127.0.0.1:3001" autocomplete="off"></label>
+          <label>正向 Access Token（可选）<input name="token" type="password" autocomplete="off" placeholder="未设置"></label>
         </div>
-        <label class="check"><input type="checkbox" name="clear_token" value="1"> 清空 Access Token</label>
-        <button type="submit" id="onebotBtn" class="primary">保存并重连</button>
+        <label class="check"><input type="checkbox" name="clear_token" value="1"> 清空正向 Access Token</label>
+        <div class="grid2" style="margin-top:8px">
+          <label class="check" style="margin-bottom:10px"><input type="checkbox" id="reverseEnabled" value="1"> 启用反向 WebSocket（OneBot 主动连接本服务）</label>
+          <label>反向 WebSocket 端口<input name="reversePort" type="number" min="1" max="65535" value="18081"></label>
+        </div>
+        <label>反向 WS Token（每次启动自动生成；也可点下方重置）<input id="reverseToken" readonly spellcheck="false" style="font-family:ui-monospace,Consolas,monospace" autocomplete="off"></label>
+        <div class="inline-form" style="margin-top:8px">
+          <button type="button" id="copyReverseTokenBtn" class="ghost">复制反向 Token</button>
+          <button type="button" id="resetReverseTokenBtn" class="ghost">重置反向 Token</button>
+        </div>
+        <button type="submit" id="onebotBtn" class="primary" style="margin-top:10px">保存并重连</button>
       </form>
       <p id="onebotStatus" class="muted"></p>
-      <p class="muted">留空地址并保存 = 停用 OneBot 桥。除房间码外的输入都由浏览器用服务端公钥加密后提交。</p>
+      <p class="muted">正向：本程序连到你 OneBot 的 ws 地址；反向：OneBot 连到本程序 <code>ws://&lt;主机&gt;:&lt;反向端口&gt;/</code>，请求头加 <code>Authorization: Bearer &lt;反向Token&gt;</code>（或 URL 带 <code>?access_token=&lt;反向Token&gt;</code>）。反向 Token 每次启动自动重新生成，重启后需到 OneBot 端更新，或用「重置反向 Token」。正向地址留空且不启用反向 = 停用 OneBot 桥。</p>
     </section>
 
     <div class="grid-cards">
@@ -255,22 +265,38 @@
 
     <section id="repliesSec" class="card">
       <h2>OneBot 回复语句</h2>
-      <p class="muted">占位符：<code>{code}</code> 房间码；<code>{players}</code> 人数数字（未知为 ?）；<code>{playersText}</code> 人数（如 2人 / 人数未知）；<code>{count}</code> 活跃房间数；<code>{cooldown}</code> 冷却时长；<code>{retry}</code> 剩余秒数。列表回复 = 标题 + 换行 + 每个房间一行。</p>
+      <p class="muted">基础占位符：<code>{code}</code> 房间码；<code>{PlayerNumber}</code> 当前人数/人数上限（如 4/20，条件不满足显示 未知）；<code>{players}</code> 人数数字（未知为空）；<code>{playersText}</code> 人数（如 2人）；<code>{maxPlayers}</code> 人数上限（数字）；<code>{maxPlayersText}</code> 人数上限（如 20人）；<code>{count}</code> 活跃房间数；<code>{cooldown}</code> 冷却时长；<code>{retry}</code> 剩余秒数。<br>
+     房间信息：<code>{ascent}</code> 难度层级（数字）；<code>{difficulty}</code> 如 Ascent 3；<code>{customRun}</code> 是否自定义难度（是/否）；<code>{runSettings}</code> 标准 / 自定义；<code>{map}</code> 当前地图段（Beach/Tropics/Alpine/Caldera/TheKiln/Peak/Void）；<code>{scene}</code> 当前场景/关卡（如 Airport、Level_12）；<code>{rotationIndex}</code> 轮替编号；<code>{biomes}</code> 该地图的群系组合（如 海岸/森蕈/雪山/火山）；<code>{variants}</code> 变体名；<code>{mapRaw}</code> / <code>{sceneRaw}</code> / <code>{biomesRaw}</code> / <code>{variantsRaw}</code> 英文原值。<br>
+     发送者/查询者：<code>{sender}</code> <code>{senderId}</code> <code>{senderName}</code> 房间码发送者；<code>{querier}</code> <code>{querierId}</code> <code>{querierName}</code> 查询者。<br>
+     换行：直接回车或写 <code>\n</code>，也可用 <code>{newline}</code> / <code>{nl}</code>。消息段：<code>{reply}</code> 引用触发消息、<code>{at}</code> @触发者、<code>{at:QQ号}</code> @指定人；搭配人的标记：<code>{at:querier}</code>/<code>{reply:querier}</code> 指向查询者（等同 {at}/{reply}），<code>{at:sender}</code>/<code>{reply:sender}</code> 指向该房间码的发送者（列表里每个房间各自生效）。模板里一旦出现这些标记，就不再自动加引用和@，可按需摆放（默认模板已内置 <code>{reply}{at}</code> 前缀，可直接编辑/移动/删除；私聊自动忽略 @ 段）。<br>
+     列表回复 = 标题 + 换行 + 每个房间一行。</p>
       <form id="repliesForm">
         <div class="grid2">
-          <label>单码在线<input name="singleAlive"></label>
-          <label>单码不存在<input name="singleDead"></label>
-          <label>活跃列表标题<input name="activeHeader"></label>
-          <label>活跃房间行<input name="activeLine"></label>
-          <label>无活跃房间<input name="noActive"></label>
-          <label>账号冷却<input name="accountCooldown"></label>
-          <label>群聊多码冷却<input name="groupCooldown"></label>
-          <label>服务拥堵<input name="overload"></label>
-          <label>人数未知<input name="playersUnknown"></label>
+          <label>单码在线<textarea name="singleAlive" rows="2"></textarea></label>
+          <label>单码不存在<textarea name="singleDead" rows="2"></textarea></label>
+          <label>活跃列表标题<textarea name="activeHeader" rows="2"></textarea></label>
+          <label>活跃房间行<textarea name="activeLine" rows="2"></textarea></label>
+          <label>无活跃房间<textarea name="noActive" rows="2"></textarea></label>
+          <label>账号冷却<textarea name="accountCooldown" rows="2"></textarea></label>
+          <label>群聊多码冷却<textarea name="groupCooldown" rows="2"></textarea></label>
+          <label>服务拥堵<textarea name="overload" rows="2"></textarea></label>
+          <label>人数未知<textarea name="playersUnknown" rows="2"></textarea></label>
         </div>
         <button type="submit" class="primary">保存回复语句</button>
       </form>
       <p id="repliesStatus" class="muted"></p>
+    </section>
+
+    <section id="transSec" class="card">
+      <h2>英文参数翻译</h2>
+      <p class="muted">每行一条 <code>英文=中文</code>，用于模板里的 <code>{map}</code> / <code>{scene}</code> / <code>{difficulty}</code>（也支持按空格逐词翻译，如 <code>Ascent=升华</code>）。未配置时原样显示；<code>{mapRaw}</code> / <code>{sceneRaw}</code> 永远显示英文原值。<br>
+      目前会拿到的英文参数：<code>{scene}</code> = Airport、Level_0…Level_207（房间属性 curScn）；<code>{map}</code> = Beach / Tropics / Alpine / Caldera / TheKiln / Peak / Void；<code>{biomes}</code> = Shore / Tropics / Alpine / Volcano / Mesa / Roots / Swamp；<code>{variants}</code> = Default / RedBeach / DeepWoods / Spiky…；<code>{difficulty}</code> = Ascent N（可只翻译 Ascent 这个词）。<br>
+      <b>翻译值留空</b>（例如写 <code>Shore=</code>）= 从 <code>{biomes}</code> 列表里隐藏该项（默认已内置官方简中：海岸/雨林/雪山/火山/熔炉/顶峰/方山/森蕈/天底）。</p>
+      <textarea id="transText" rows="6" spellcheck="false" placeholder="Alpine=高山&#10;Beach=海岸&#10;Airport=机场"></textarea>
+      <div class="inline-form" style="margin-top:8px">
+        <button type="button" id="saveTransBtn" class="primary">保存翻译</button>
+      </div>
+      <p id="transStatus" class="muted"></p>
     </section>
 
     <section id="apiKeySec" class="card">
@@ -313,12 +339,15 @@ function notify(msg, kind) {
   box.appendChild(el);
   setTimeout(() => { el.style.transition = 'opacity .3s'; el.style.opacity = '0'; setTimeout(() => el.remove(), 320); }, 3200);
 }
+function autoGrow(el) { try { el.style.height = 'auto'; el.style.height = Math.max(el.scrollHeight, 40) + 'px'; } catch (e) {} }
+document.querySelectorAll('#repliesSec textarea').forEach(t => { t.addEventListener('input', () => autoGrow(t)); autoGrow(t); });
 let timer = null;
 let onebotLoaded = false;
 let mcpLoaded = false;
 let settingsLoaded = false;
 let policyLoaded = false;
 let repliesLoaded = false;
+let transLoaded = false;
 let cryptoKeyLoaded = false;
 let apiKeyLoaded = false;
 let accountsLoaded = false;
@@ -429,7 +458,8 @@ async function encField(v) {
   if (v === null || v === undefined) return '';
   v = String(v);
   if (v === '') return '';
-  return 'enc:' + await rsaEncrypt(v);
+  try { return 'enc:' + await rsaEncrypt(v); }
+  catch (e) { if (String(e && e.message || '').indexOf('过长') >= 0) return v; throw e; }
 }
 async function postEnc(url, fields, plainKeys) {
   const out = {};
@@ -541,6 +571,7 @@ function render(s) {
   if (!settingsLoaded) loadSettings();
   if (!policyLoaded) loadPolicy();
   if (!repliesLoaded) loadReplies();
+  if (!transLoaded) loadTranslations();
   if (!cryptoKeyLoaded) loadCryptoKey();
   if (!apiKeyLoaded) loadApiKey();
 }
@@ -611,6 +642,7 @@ async function loadReplies() {
     if (j.error) { $('repliesStatus').textContent = j.error; return; }
     const f = $('repliesForm');
     for (const k of ['singleAlive', 'singleDead', 'activeHeader', 'activeLine', 'noActive', 'accountCooldown', 'groupCooldown', 'overload', 'playersUnknown']) f[k].value = j[k] == null ? '' : j[k];
+    document.querySelectorAll('#repliesSec textarea').forEach(autoGrow);
     $('repliesStatus').textContent = '';
   } catch (e) { $('repliesStatus').textContent = '获取回复语句失败: ' + e; }
 }
@@ -625,6 +657,24 @@ $('repliesForm').addEventListener('submit', async ev => {
     if (r.error) { $('repliesStatus').textContent = r.error; return; }
     $('repliesStatus').textContent = '已保存并立即生效';
   } catch (e) { $('repliesStatus').textContent = '保存失败: ' + e.message; }
+});
+async function loadTranslations() {
+  transLoaded = true;
+  try {
+    const r = await fetch('/api/translations', { cache: 'no-store' });
+    const j = await r.json();
+    if (j.error) { $('transStatus').textContent = j.error; return; }
+    $('transText').value = j.text || '';
+    $('transStatus').textContent = '';
+  } catch (e) { $('transStatus').textContent = '获取翻译表失败: ' + e; }
+}
+$('saveTransBtn').addEventListener('click', async () => {
+  try {
+    const r = await post('/api/translations', { text: $('transText').value });
+    if (r.error) { $('transStatus').textContent = r.error; return; }
+    $('transText').value = r.text || '';
+    $('transStatus').textContent = '已保存并立即生效';
+  } catch (e) { $('transStatus').textContent = '保存失败: ' + e.message; }
 });
 async function loadSettings() {
   settingsLoaded = true;
@@ -782,16 +832,29 @@ $('mcpToggle').addEventListener('change', async () => {
     $('mcpStatus').textContent = r.enabled ? '已开启' : '已关闭（默认）';
   } catch (e) { $('mcpStatus').textContent = '设置失败: ' + e; }
 });
+function onebotStatusText(j, saved) {
+  const parts = [];
+  if (j.url) parts.push(j.forwardConnected ? '正向已连接' : (saved ? '正向已保存，连接中…' : '正向已配置，未连接'));
+  if (j.reverseEnabled) parts.push('反向' + (j.reverseConnected ? '已连接' : '监听中，端口 ' + j.reversePort));
+  if (!parts.length) parts.push('未启用 OneBot（正向/反向都未配置）');
+  return parts.join(' · ') + ' · 正向Token：' + (j.hasToken ? '已设置' : '未设置');
+}
+function applyOnebotState(j, saved) {
+  $('onebotForm').url.value = j.url || '';
+  $('onebotForm').token.value = '';
+  $('onebotForm').token.placeholder = j.hasToken ? '已设置（留空保持不变）' : '未设置';
+  $('onebotForm').reversePort.value = j.reversePort || 18081;
+  $('reverseEnabled').checked = !!j.reverseEnabled;
+  $('reverseToken').value = j.reverseToken || '';
+  $('onebotStatus').textContent = onebotStatusText(j, saved);
+}
 async function loadOneBot() {
   onebotLoaded = true;
   try {
     const r = await fetch('/api/onebot', { cache: 'no-store' });
     const j = await r.json();
     if (j.error) { $('onebotStatus').textContent = j.error; return; }
-    $('onebotForm').url.value = j.url || '';
-    $('onebotForm').token.value = '';
-    $('onebotForm').token.placeholder = j.hasToken ? '已设置（留空保持不变）' : '未设置';
-    $('onebotStatus').textContent = (j.url ? (j.connected ? '已连接' : '已配置，连接中/未连接') : '未配置（已停用）') + ' · Token：' + (j.hasToken ? '已设置' : '未设置');
+    applyOnebotState(j, false);
   } catch (e) { $('onebotStatus').textContent = '获取配置失败: ' + e; }
 }
 function pollSoon() {
@@ -820,15 +883,30 @@ $('onebotForm').addEventListener('submit', async ev => {
   ev.preventDefault();
   const f = new FormData(ev.target);
   try {
-    const r = await postEnc('/api/onebot', { url: f.get('url') || '', token: f.get('token') || '', clear_token: f.get('clear_token') || '' });
+    const r = await postEnc('/api/onebot', {
+      url: f.get('url') || '', token: f.get('token') || '', clear_token: f.get('clear_token') || '',
+      reverseEnabled: $('reverseEnabled').checked ? '1' : '0', reversePort: f.get('reversePort') || '18081'
+    });
     if (r.error) { $('onebotStatus').textContent = r.error; return; }
     onebotLoaded = true;
-    $('onebotForm').url.value = r.url || '';
-    $('onebotForm').token.value = '';
-    $('onebotForm').token.placeholder = r.hasToken ? '已设置（留空保持不变）' : '未设置';
+    applyOnebotState(r, true);
     $('onebotForm').clear_token.checked = false;
-    $('onebotStatus').textContent = (r.url ? (r.connected ? '已连接' : '已保存，连接中…') : '已保存：未配置（已停用）') + ' · Token：' + (r.hasToken ? '已设置' : '未设置');
   } catch (e) { $('onebotStatus').textContent = '保存失败: ' + e.message; }
+});
+$('copyReverseTokenBtn').addEventListener('click', async () => {
+  const t = $('reverseToken').value || '';
+  if (!t) return;
+  try { await navigator.clipboard.writeText(t); $('onebotStatus').textContent = '反向 Token 已复制'; }
+  catch (e) { $('reverseToken').select(); try { document.execCommand('copy'); $('onebotStatus').textContent = '反向 Token 已复制'; } catch (e2) { $('onebotStatus').textContent = '复制失败，请手动复制'; } }
+});
+$('resetReverseTokenBtn').addEventListener('click', async () => {
+  if (!confirm('确定重置反向 Token？重置后旧 Token 立即失效，OneBot 端需要更新。')) return;
+  try {
+    const r = await post('/api/onebot/reset_token', {});
+    if (r.error) { $('onebotStatus').textContent = r.error; return; }
+    applyOnebotState(r, false);
+    $('onebotStatus').textContent = '反向 Token 已重置 · ' + (r.reverseEnabled ? '反向监听中' : '反向未启用（启用并保存后生效）');
+  } catch (e) { $('onebotStatus').textContent = '重置失败: ' + e.message; }
 });
 $('qrBtn').addEventListener('click', async () => {
   const s = await post('/api/qr', {});

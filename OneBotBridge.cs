@@ -3,7 +3,10 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -13,69 +16,160 @@ using System.Threading.Tasks;
 namespace PeakRoomStatus
 {
     /// <summary>
-    /// OneBot 11 正向 WebSocket 客户端：
-    ///   - 环境变量 ONEBOT_WS_URL（如 ws://127.0.0.1:3001）启用；ONEBOT_ACCESS_TOKEN 可选
+    /// OneBot 11 桥：
+    ///   - 正向 WebSocket 客户端：连接 onebot.config.json 里的 url（如 ws://127.0.0.1:3001/ws）
+    ///   - 反向 WebSocket 服务端：在 reversePort 上监听，OneBot 实现（NapCat/Lagrange 等）反向连接本程序；
+    ///     握手需带 Authorization: Bearer &lt;reverseToken&gt; 或 ?access_token=&lt;reverseToken&gt;
+    ///     反向 Token 每次启动自动重新生成；也可在网页点「重置反向 Token」
     ///   - 本地滚动缓存 24 小时内的群聊/私聊消息（不限制条数，按时间清理）
     ///   - 群里被 @ 时：@ 消息本身带 8 位大写字母/数字房间码 → 只查该码；否则扫本群 24h 缓存里的房间码
     ///   - 私聊：只查该用户 24h 内发过的房间码
-    ///   - 活跃房间回复格式：每行 "当前活跃房间:房间码"
     /// </summary>
     internal static class OneBotBridge
     {
         private static readonly object _ctlLock = new();
         private static CancellationTokenSource? _cts;
+        private static CancellationTokenSource? _reverseCts;
         private static volatile string _url = "";
         private static volatile string _token = "";
-        private static volatile bool _connected;
+        private static volatile bool _forwardConnected;
+        private static volatile bool _reverseEnabled;
+        private static volatile int _reversePort = 18081;
+        private static volatile string _reverseToken = "";
+        private static volatile bool _reverseConnected;
         private static volatile string _lastError = "";
+        private static TcpListener? _reverseListener;
+
+        private sealed class Config
+        {
+            public string Url = "";
+            public string Token = "";
+            public bool ReverseEnabled;
+            public int ReversePort = 18081;
+            public string ReverseToken = "";
+        }
+
+        public static bool ReverseEnabled => _reverseEnabled;
+        public static int ReversePort => _reversePort;
 
         public static void StartIfConfigured()
         {
-            var (url, token) = LoadConfig();
-            lock (_ctlLock) { ApplyLocked(url, token, announce: false); }
+            var cfg = LoadConfig();
+            lock (_ctlLock)
+            {
+                // 每次启动重新生成反向 WS Token 并写回配置（旧的立即失效）
+                cfg.ReverseToken = GenerateToken();
+                SaveConfig(cfg);
+                ApplyLocked(cfg, announce: false);
+            }
         }
 
         /// <summary>
         /// 网页修改配置：持久化到 onebot.config.json 并立即重连。
-        /// token 为空字符串时保持原 token（不修改）；clearToken=true 时清空 token。
+        /// token 为空字符串时保持原正向 token；clearToken=true 时清空正向 token。
         /// </summary>
-        public static void UpdateConfig(string url, string? token, bool clearToken = false)
+        public static void UpdateConfig(string url, string? token, bool clearToken = false,
+            bool? reverseEnabled = null, int? reversePort = null)
         {
             url = (url ?? "").Trim();
             lock (_ctlLock)
             {
-                string newToken = clearToken ? "" : (string.IsNullOrWhiteSpace(token) ? _token : token.Trim());
-                SaveConfig(url, newToken);
-                ApplyLocked(url, newToken, announce: true);
+                var cfg = CurrentConfigLocked();
+                cfg.Url = url;
+                cfg.Token = clearToken ? "" : (string.IsNullOrWhiteSpace(token) ? _token : token!.Trim());
+                if (reverseEnabled.HasValue) cfg.ReverseEnabled = reverseEnabled.Value;
+                if (reversePort.HasValue) cfg.ReversePort = reversePort.Value;
+                if (string.IsNullOrEmpty(cfg.ReverseToken)) cfg.ReverseToken = GenerateToken();
+                SaveConfig(cfg);
+                ApplyLocked(cfg, announce: true);
             }
         }
 
-        /// <summary>给网页用的状态：不返回 token 明文，只返回是否已设置。</summary>
+        /// <summary>手动重置反向 WS Token（生成新的、保存、重启反向监听）。</summary>
+        public static string ResetReverseToken()
+        {
+            lock (_ctlLock)
+            {
+                var cfg = CurrentConfigLocked();
+                cfg.ReverseToken = GenerateToken();
+                SaveConfig(cfg);
+                ApplyLocked(cfg, announce: false);
+                Console.WriteLine("[onebot] 反向 Token 已重置");
+                return cfg.ReverseToken;
+            }
+        }
+
+        private static Config CurrentConfigLocked()
+        {
+            return new Config
+            {
+                Url = _url,
+                Token = _token,
+                ReverseEnabled = _reverseEnabled,
+                ReversePort = _reversePort <= 0 ? 18081 : _reversePort,
+                ReverseToken = _reverseToken
+            };
+        }
+
         public static object GetState()
             => new Dictionary<string, object?>
             {
                 ["url"] = _url,
                 ["hasToken"] = _token.Length > 0,
-                ["connected"] = _connected,
+                ["connected"] = _forwardConnected || _reverseConnected,
+                ["forwardConnected"] = _forwardConnected,
+                ["reverseEnabled"] = _reverseEnabled,
+                ["reversePort"] = _reversePort,
+                ["reverseToken"] = _reverseToken,
+                ["reverseConnected"] = _reverseConnected,
                 ["error"] = _lastError
             };
 
-        private static void ApplyLocked(string url, string token, bool announce)
+        private static string GenerateToken()
         {
-            try { _cts?.Cancel(); } catch { }
-            _cts = new CancellationTokenSource();
-            _url = url;
-            _token = token;
-            _connected = false;
-            _lastError = "";
-            if (url.Length == 0) return;
-            var ct = _cts.Token;
-            Console.WriteLine($"[onebot] {(announce ? "配置已更新" : "已启用")}：{url}");
-            _ = Task.Run(() => RunLoopAsync(url, token, ct));
+            var bytes = RandomNumberGenerator.GetBytes(24);
+            return Convert.ToHexString(bytes).ToLowerInvariant();   // 48 位 hex
         }
 
-        private static (string url, string token) LoadConfig()
+        private static void ApplyLocked(Config cfg, bool announce)
         {
+            try { _cts?.Cancel(); } catch { }
+            try { _reverseCts?.Cancel(); } catch { }
+            try { _reverseListener?.Stop(); } catch { }
+            _cts = new CancellationTokenSource();
+            _reverseCts = new CancellationTokenSource();
+            _url = cfg.Url;
+            _token = cfg.Token;
+            _reverseEnabled = cfg.ReverseEnabled;
+            _reversePort = cfg.ReversePort;
+            _reverseToken = cfg.ReverseToken;
+            _forwardConnected = false;
+            _reverseConnected = false;
+            _lastError = "";
+            var fct = _cts.Token;
+            if (_url.Length > 0)
+            {
+                if (announce) Console.WriteLine($"[onebot] 正向 WS 已启用：{_url}");
+                _ = Task.Run(() => RunLoopAsync(_url, _token, fct));
+            }
+            if (_reverseEnabled)
+            {
+                var rct = _reverseCts.Token;
+                Console.WriteLine($"[onebot] 反向 WS 已启用：ws://0.0.0.0:{_reversePort}/");
+                _ = Task.Run(() => ReverseLoopAsync(_reversePort, _reverseToken, rct));
+            }
+        }
+
+        private static Config LoadConfig()
+        {
+            var cfg = new Config
+            {
+                Url = (Environment.GetEnvironmentVariable("ONEBOT_WS_URL") ?? "").Trim(),
+                Token = (Environment.GetEnvironmentVariable("ONEBOT_ACCESS_TOKEN") ?? "").Trim(),
+                ReverseEnabled = (Environment.GetEnvironmentVariable("ONEBOT_REVERSE_ENABLED") ?? "").Trim() == "1",
+                ReversePort = int.TryParse((Environment.GetEnvironmentVariable("ONEBOT_REVERSE_PORT") ?? "").Trim(), out int ep) && ep > 0 && ep <= 65535 ? ep : 18081,
+                ReverseToken = (Environment.GetEnvironmentVariable("ONEBOT_REVERSE_TOKEN") ?? "").Trim()
+            };
             try
             {
                 string path = ConfigFile;
@@ -83,27 +177,38 @@ namespace PeakRoomStatus
                 {
                     using var doc = JsonDocument.Parse(File.ReadAllText(path));
                     var root = doc.RootElement;
-                    string u = root.TryGetProperty("url", out var ue) && ue.ValueKind == JsonValueKind.String ? ue.GetString() ?? "" : "";
-                    string t = root.TryGetProperty("token", out var te) && te.ValueKind == JsonValueKind.String ? te.GetString() ?? "" : "";
-                    if (u.Trim().Length > 0 || t.Trim().Length > 0)
-                        return (u.Trim(), t.Trim());
+                    string u = root.TryGetProperty("url", out var ue) && ue.ValueKind == JsonValueKind.String ? ue.GetString() ?? "" : null;
+                    string t = root.TryGetProperty("token", out var te) && te.ValueKind == JsonValueKind.String ? te.GetString() ?? "" : null;
+                    if (u != null) cfg.Url = u.Trim();
+                    if (t != null) cfg.Token = t.Trim();
+                    if (root.TryGetProperty("reverseEnabled", out var re) && (re.ValueKind == JsonValueKind.True || re.ValueKind == JsonValueKind.False))
+                        cfg.ReverseEnabled = re.GetBoolean();
+                    if (root.TryGetProperty("reversePort", out var rp) && rp.ValueKind == JsonValueKind.Number && rp.TryGetInt32(out int port) && port > 0 && port <= 65535)
+                        cfg.ReversePort = port;
+                    if (root.TryGetProperty("reverseToken", out var rt) && rt.ValueKind == JsonValueKind.String)
+                        cfg.ReverseToken = (rt.GetString() ?? "").Trim();
                 }
             }
             catch (Exception ex) { Console.WriteLine("[onebot] 读取配置文件失败: " + ex.Message); }
-
-            return ((Environment.GetEnvironmentVariable("ONEBOT_WS_URL") ?? "").Trim(),
-                    (Environment.GetEnvironmentVariable("ONEBOT_ACCESS_TOKEN") ?? "").Trim());
+            return cfg;
         }
 
-        private static void SaveConfig(string url, string token)
+        private static void SaveConfig(Config cfg)
         {
             try
             {
                 string path = ConfigFile;
                 string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                var cfg = new Dictionary<string, string?> { ["url"] = url, ["token"] = token };
-                File.WriteAllText(path, JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true }));
+                var d = new Dictionary<string, object?>
+                {
+                    ["url"] = cfg.Url,
+                    ["token"] = cfg.Token,
+                    ["reverseEnabled"] = cfg.ReverseEnabled,
+                    ["reversePort"] = cfg.ReversePort,
+                    ["reverseToken"] = cfg.ReverseToken
+                };
+                File.WriteAllText(path, JsonSerializer.Serialize(d, new JsonSerializerOptions { WriteIndented = true }));
                 if (!OperatingSystem.IsWindows())
                     File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
                 Console.WriteLine($"[onebot] 配置已保存: {Path.GetFullPath(path)}");
@@ -140,7 +245,7 @@ namespace PeakRoomStatus
                     using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     connectCts.CancelAfter(TimeSpan.FromSeconds(15));
                     await ws.ConnectAsync(new Uri(url), connectCts.Token);
-                    _connected = true;
+                    _forwardConnected = true;
                     _lastError = "";
                     Console.WriteLine("[onebot] WebSocket 已连接");
                     using var reg = ct.Register(() => { try { ws.Abort(); } catch { } });
@@ -154,12 +259,209 @@ namespace PeakRoomStatus
                 }
                 finally
                 {
-                    _connected = false;
+                    _forwardConnected = false;
                     try { ws?.Dispose(); } catch { }
                 }
                 if (ct.IsCancellationRequested) break;
                 try { await Task.Delay(3000, ct); } catch { break; }
             }
+        }
+
+        // ---------- 反向 WebSocket 服务端 ----------
+
+        private static async Task ReverseLoopAsync(int port, string token, CancellationToken ct)
+        {
+            TcpListener? listener = null;
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, port);
+                listener.Start();
+                _reverseListener = listener;
+                Console.WriteLine($"[onebot] 反向 WS 监听中：ws://0.0.0.0:{port}/");
+                while (!ct.IsCancellationRequested)
+                {
+                    TcpClient client;
+                    try { client = await listener.AcceptTcpClientAsync(); }
+                    catch (Exception ex)
+                    {
+                        if (ct.IsCancellationRequested) break;
+                        _lastError = "反向 WS 接受连接失败: " + ex.Message;
+                        try { await Task.Delay(500, ct); } catch { break; }
+                        continue;
+                    }
+                    _ = Task.Run(() => HandleReverseClientAsync(client, token, ct));
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!ct.IsCancellationRequested)
+                {
+                    _lastError = $"反向 WS 启动失败(端口 {port}): {ex.Message}";
+                    Console.WriteLine("[onebot] " + _lastError);
+                }
+            }
+            finally
+            {
+                try { listener?.Stop(); } catch { }
+                if (ReferenceEquals(_reverseListener, listener)) _reverseListener = null;
+            }
+        }
+
+        private static string? ExtractAccessToken(string? authorization, string requestLine)
+        {
+            if (!string.IsNullOrEmpty(authorization))
+            {
+                string a = authorization.Trim();
+                if (a.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return a.Substring(7).Trim();
+                if (a.StartsWith("Token ", StringComparison.OrdinalIgnoreCase)) return a.Substring(6).Trim();
+            }
+            int q = requestLine.IndexOf('?');
+            if (q >= 0)
+            {
+                string query = requestLine.Substring(q + 1);
+                int sp = query.IndexOf(' ');
+                if (sp >= 0) query = query.Substring(0, sp);
+                foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int eq = part.IndexOf('=');
+                    if (eq <= 0) continue;
+                    if (!part.Substring(0, eq).Equals("access_token", StringComparison.OrdinalIgnoreCase)) continue;
+                    string v = WebUtility.UrlDecode(part.Substring(eq + 1)) ?? "";
+                    return v;
+                }
+            }
+            return null;
+        }
+
+        private static async Task WriteHttpResponse(Stream stream, string statusLine)
+        {
+            byte[] resp = Encoding.ASCII.GetBytes($"HTTP/1.1 {statusLine}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            try { await stream.WriteAsync(resp); await stream.FlushAsync(); } catch { }
+        }
+
+        private static async Task HandleReverseClientAsync(TcpClient client, string expectedToken, CancellationToken ct)
+        {
+            try
+            {
+                using var _ = client;
+                client.NoDelay = true;
+                NetworkStream stream = client.GetStream();
+
+                // 读 HTTP 握手请求头（上限 16KB）
+                var ms = new MemoryStream();
+                var buf = new byte[4096];
+                int headerEnd = -1;
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+                while (ms.Length < 16384)
+                {
+                    int n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), timeoutCts.Token);
+                    if (n <= 0) return;
+                    ms.Write(buf, 0, n);
+                    var cur = Encoding.ASCII.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+                    headerEnd = cur.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    if (headerEnd >= 0) break;
+                }
+                if (headerEnd < 0) return;
+                byte[] raw = ms.ToArray();
+                string head = Encoding.ASCII.GetString(raw, 0, headerEnd);
+                string[] lines = head.Split("\r\n");
+                string requestLine = lines.Length > 0 ? lines[0] : "";
+                if (!requestLine.StartsWith("GET ", StringComparison.OrdinalIgnoreCase)) { await WriteHttpResponse(stream, "400 Bad Request"); return; }
+                var hdrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    int c = lines[i].IndexOf(':');
+                    if (c > 0) hdrs[lines[i].Substring(0, c).Trim()] = lines[i].Substring(c + 1).Trim();
+                }
+                if (!hdrs.TryGetValue("Sec-WebSocket-Key", out var key) || string.IsNullOrEmpty(key))
+                {
+                    await WriteHttpResponse(stream, "400 Bad Request");
+                    return;
+                }
+                hdrs.TryGetValue("Authorization", out var auth);
+                string? provided = ExtractAccessToken(auth, requestLine);
+                if (expectedToken.Length > 0)
+                {
+                    byte[] a = Encoding.UTF8.GetBytes(provided ?? "");
+                    byte[] b = Encoding.UTF8.GetBytes(expectedToken);
+                    if (a.Length != b.Length || !CryptographicOperations.FixedTimeEquals(a, b))
+                    {
+                        Console.WriteLine("[onebot] 反向 WS 拒绝：token 不匹配");
+                        await WriteHttpResponse(stream, "401 Unauthorized");
+                        return;
+                    }
+                }
+                string accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+                string resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n";
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(resp), timeoutCts.Token);
+                await stream.FlushAsync(timeoutCts.Token);
+
+                // 握手后可能有多读进来的帧字节，用 PrefixStream 接回去
+                Stream wsStream = stream;
+                int extraStart = headerEnd + 4;
+                if (extraStart < raw.Length)
+                    wsStream = new PrefixStream(raw.AsSpan(extraStart).ToArray(), stream);
+                using var ws = WebSocket.CreateFromStream(wsStream, new WebSocketCreationOptions { IsServer = true });
+                _reverseConnected = true;
+                _lastError = "";
+                Console.WriteLine("[onebot] 反向 WebSocket 已连接");
+                using var reg = ct.Register(() => { try { ws.Abort(); } catch { } });
+                try { await new OneBotConnection(ws).RunAsync(); }
+                finally { _reverseConnected = false; }
+            }
+            catch (Exception ex)
+            {
+                if (!ct.IsCancellationRequested)
+                    Console.WriteLine("[onebot] 反向连接处理异常: " + ex.Message);
+            }
+        }
+
+        /// <summary>把握手时多读的字节放在最前面，再转发给底层流。</summary>
+        private sealed class PrefixStream : Stream
+        {
+            private readonly byte[] _prefix;
+            private int _pos;
+            private readonly Stream _inner;
+            public PrefixStream(byte[] prefix, Stream inner) { _prefix = prefix; _inner = inner; }
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() => _inner.Flush();
+            public override Task FlushAsync(CancellationToken ct) => _inner.FlushAsync(ct);
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (_pos < _prefix.Length)
+                {
+                    int n = Math.Min(count, _prefix.Length - _pos);
+                    Array.Copy(_prefix, _pos, buffer, offset, n);
+                    _pos += n;
+                    return n;
+                }
+                return _inner.Read(buffer, offset, count);
+            }
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+            {
+                if (_pos < _prefix.Length)
+                {
+                    int n = Math.Min(buffer.Length, _prefix.Length - _pos);
+                    _prefix.AsMemory(_pos, n).CopyTo(buffer);
+                    _pos += n;
+                    return n;
+                }
+                return await _inner.ReadAsync(buffer, ct);
+            }
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+                => ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
+            public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) => _inner.WriteAsync(buffer, ct);
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) => _inner.WriteAsync(buffer, offset, count, ct);
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            protected override void Dispose(bool disposing) { if (disposing) { try { _inner.Dispose(); } catch { } } base.Dispose(disposing); }
+            public override async ValueTask DisposeAsync() { try { await _inner.DisposeAsync(); } catch { } await base.DisposeAsync(); }
         }
     }
 
@@ -172,15 +474,32 @@ namespace PeakRoomStatus
         private const long WindowSeconds = 24 * 3600;
         private const int MaxCodesPerQuery = 50;   // 单次触发最多查多少个不同的码（缓存不限制条数）
 
-        private readonly ClientWebSocket _ws;
+        private readonly WebSocket _ws;
         private readonly SemaphoreSlim _sendLock = new(1, 1);
         private readonly SemaphoreSlim _handleLock = new(1, 1);
         private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pending = new();
 
-        // 只缓存房间码：key(群/私聊用户) → (房间码 → unix 过期时间)，每个码各自 24h
+        // 缓存房间码（含发送者 QQ/昵称）：key(群/私聊用户) → (房间码 → 条目)，每个码各自 24h
+        private sealed class CachedCode
+        {
+            public string Code = "";
+            public long Expiry;
+            public long SenderId;
+            public string SenderName = "";
+            public long MessageId;
+        }
+
+        private sealed class CodeRef
+        {
+            public string Code = "";
+            public long SenderId;
+            public string SenderName = "";
+            public long MessageId;
+        }
+
         private readonly object _cacheLock = new();
-        private readonly Dictionary<long, Dictionary<string, long>> _groupCodes = new();
-        private readonly Dictionary<long, Dictionary<string, long>> _privateCodes = new();
+        private readonly Dictionary<long, Dictionary<string, CachedCode>> _groupCodes = new();
+        private readonly Dictionary<long, Dictionary<string, CachedCode>> _privateCodes = new();
 
         // 事件去重（同一条消息重复推送只处理一次；不是聊天记录缓存）
         private readonly object _seenLock = new();
@@ -190,7 +509,7 @@ namespace PeakRoomStatus
         private int _echoSeq;
         private volatile bool _closed;
 
-        public OneBotConnection(ClientWebSocket ws) => _ws = ws;
+        public OneBotConnection(WebSocket ws) => _ws = ws;
 
         public async Task RunAsync()
         {
@@ -267,25 +586,39 @@ namespace PeakRoomStatus
 
             long messageId = GetLong(root, "message_id");
             string text = ExtractText(root);
+            string senderName = GetSenderName(root, userId);
 
             if (!MarkMessage(messageId)) return;   // 同一条消息重复推送只处理一次
 
-            // 每条新消息都尝试提取：只有符合规则的房间码才会被缓存（不存聊天文本）
+            // 每条新消息都尝试提取：只有符合规则的房间码才会被缓存（不存聊天文本，只存发送者信息）
             var codes = ExtractRoomCodes(text);
 
             if (messageType == "group")
             {
                 long groupId = GetLong(root, "group_id");
                 if (groupId == 0) return;
-                if (codes.Count > 0) CacheCodes(_groupCodes, groupId, codes);
+                if (codes.Count > 0) CacheCodes(_groupCodes, groupId, codes, userId, senderName, messageId);
                 if (!IsAtBot(root, selfId)) return;
-                _ = Task.Run(() => HandleGroupMentionAsync(groupId, userId, messageId, text));
+                _ = Task.Run(() => HandleGroupMentionAsync(groupId, userId, senderName, messageId, text));
             }
             else if (messageType == "private")
             {
-                if (codes.Count > 0) CacheCodes(_privateCodes, userId, codes);
-                _ = Task.Run(() => HandlePrivateAsync(userId, messageId, text));
+                if (codes.Count > 0) CacheCodes(_privateCodes, userId, codes, userId, senderName, messageId);
+                _ = Task.Run(() => HandlePrivateAsync(userId, senderName, messageId, text));
             }
+        }
+
+        /// <summary>发送者显示名：群名片 → 昵称 → QQ 号。</summary>
+        private static string GetSenderName(JsonElement root, long userId)
+        {
+            if (root.TryGetProperty("sender", out var sender) && sender.ValueKind == JsonValueKind.Object)
+            {
+                string card = GetString(sender, "card");
+                if (card.Length > 0) return card;
+                string nickname = GetString(sender, "nickname");
+                if (nickname.Length > 0) return nickname;
+            }
+            return userId.ToString();
         }
 
         private bool MarkMessage(long messageId)
@@ -299,10 +632,11 @@ namespace PeakRoomStatus
             }
         }
 
-        // ---------- 24h 房间码缓存（只存码，不存消息文本） ----------
+        // ---------- 24h 房间码缓存（存码 + 发送者，不存消息文本） ----------
 
-        /// <summary>缓存提取到的房间码：每个码独立 24h 过期；同一码再次出现会刷新过期时间。</summary>
-        private void CacheCodes(Dictionary<long, Dictionary<string, long>> dict, long key, IEnumerable<string> codes)
+        /// <summary>缓存提取到的房间码：每个码独立 24h 过期；同一码再次出现会刷新过期时间和发送者。</summary>
+        private void CacheCodes(Dictionary<long, Dictionary<string, CachedCode>> dict, long key, IEnumerable<string> codes,
+            long senderId, string senderName, long messageId)
         {
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             long expiry = now + (long)Math.Max(1, RoomSettings.CodeCacheTtlSeconds);
@@ -310,20 +644,21 @@ namespace PeakRoomStatus
             {
                 if (!dict.TryGetValue(key, out var map))
                 {
-                    map = new Dictionary<string, long>();
+                    map = new Dictionary<string, CachedCode>();
                     dict[key] = map;
                 }
-                foreach (var code in codes) map[code] = expiry;
+                foreach (var code in codes)
+                    map[code] = new CachedCode { Code = code, Expiry = expiry, SenderId = senderId, SenderName = senderName, MessageId = messageId };
                 PruneCodeCacheLocked(dict, now);
             }
         }
 
-        private static void PruneCodeCacheLocked(Dictionary<long, Dictionary<string, long>> dict, long now)
+        private static void PruneCodeCacheLocked(Dictionary<long, Dictionary<string, CachedCode>> dict, long now)
         {
             List<long>? emptyKeys = null;
             foreach (var kv in dict)
             {
-                var expired = kv.Value.Where(p => p.Value <= now).Select(p => p.Key).ToList();
+                var expired = kv.Value.Where(p => p.Value.Expiry <= now).Select(p => p.Key).ToList();
                 foreach (var c in expired) kv.Value.Remove(c);
                 if (kv.Value.Count == 0) (emptyKeys ??= new List<long>()).Add(kv.Key);
             }
@@ -331,53 +666,59 @@ namespace PeakRoomStatus
                 foreach (var k in emptyKeys) dict.Remove(k);
         }
 
-        /// <summary>取出该群/私聊用户 24h 内缓存的所有房间码（已过期的顺手清掉）。</summary>
-        private List<string> SnapshotCodes(Dictionary<long, Dictionary<string, long>> dict, long key)
+        /// <summary>取出该群/私聊用户 24h 内缓存的所有房间码（含发送者；已过期的顺手清掉）。</summary>
+        private List<CodeRef> SnapshotCodes(Dictionary<long, Dictionary<string, CachedCode>> dict, long key)
         {
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             lock (_cacheLock)
             {
                 PruneCodeCacheLocked(dict, now);
-                if (!dict.TryGetValue(key, out var map) || map.Count == 0) return new List<string>();
-                return map.Keys.ToList();
+                if (!dict.TryGetValue(key, out var map) || map.Count == 0) return new List<CodeRef>();
+                var list = new List<CodeRef>();
+                foreach (var v in map.Values)
+                    list.Add(new CodeRef { Code = v.Code, SenderId = v.SenderId, SenderName = v.SenderName, MessageId = v.MessageId });
+                return list;
             }
         }
 
         // ---------- 群聊 @ 处理 ----------
 
-        private async Task HandleGroupMentionAsync(long groupId, long userId, long messageId, string messageText)
+        private async Task HandleGroupMentionAsync(long groupId, long userId, string senderName, long messageId, string messageText)
         {
             await _handleLock.WaitAsync();
             try
             {
                 bool bypass = OneBotPolicy.IsBypass(userId);
 
-                // @ 消息本身附带房间码 → 只查这些码，不扫缓存
-                var codes = ExtractRoomCodes(messageText);
-                bool direct = codes.Count > 0;
-                if (!direct)
-                    codes = SnapshotCodes(_groupCodes, groupId);
-                bool multi = !direct || codes.Distinct().Count() > 1;
+                // @ 消息本身附带房间码 → 只查这些码，不扫缓存（发送者=查询者）
+                var directRefs = ExtractRoomCodes(messageText)
+                    .Select(c => new CodeRef { Code = c, SenderId = userId, SenderName = senderName, MessageId = messageId }).ToList();
+                bool direct = directRefs.Count > 0;
+                var codeRefs = direct ? directRefs : SnapshotCodes(_groupCodes, groupId);
+                bool multi = !direct || codeRefs.Select(x => x.Code).Distinct().Count() > 1;
 
                 if (multi && !bypass && OneBotPolicy.GroupMultiCooldownSeconds > 0
                     && !OneBotPolicy.CheckGroupMulti(groupId, out int retryGroup))
                 {
-                    await SendGroupTextAsync(groupId, userId, messageId, GroupCooldownReply(retryGroup), quote: true);
+                    await SendGroupTextAsync(groupId, userId, messageId, GroupCooldownReply(retryGroup, userId, senderName, messageId), quote: true);
                     return;
                 }
 
                 if (!bypass && !CheckService.TryAcquireAccountSlot("qq:" + userId, out int retryAfter))
                 {
-                    await SendGroupTextAsync(groupId, userId, messageId, AccountCooldownReply(retryAfter), quote: true);
+                    await SendGroupTextAsync(groupId, userId, messageId, AccountCooldownReply(retryAfter, userId, senderName, messageId), quote: true);
                     return;
                 }
 
                 if (multi && !bypass) OneBotPolicy.MarkGroupMulti(groupId);
 
-                var (actives, total, notice) = await CheckCodesAsync(codes, priority: bypass);
-                string singleCode = direct && codes.Count == 1 ? codes[0] : "";
-                // 房间码查询回复：引用触发消息 + @触发者；单码回复仅限消息本身直接带的单码
-                await SendGroupTextAsync(groupId, userId, messageId, notice ?? BuildReply(actives, total, direct, singleCode), quote: true);
+                var (actives, total, notice) = await CheckCodesAsync(codeRefs, priority: bypass);
+                string singleCode = direct && codeRefs.Count == 1 ? codeRefs[0].Code : "";
+                // 房间码查询回复：默认引用触发消息 + @触发者；模板里写 {reply}/{at} 可自定义（见 BuildMessageSegments）
+                string replyText = notice != null
+                    ? FormatQuerier(notice, userId, senderName, messageId)
+                    : BuildReply(actives, total, direct, singleCode, userId, senderName, messageId);
+                await SendGroupTextAsync(groupId, userId, messageId, replyText, quote: true);
             }
             catch (Exception ex)
             {
@@ -391,7 +732,7 @@ namespace PeakRoomStatus
 
         // ---------- 私聊处理 ----------
 
-        private async Task HandlePrivateAsync(long userId, long messageId, string messageText)
+        private async Task HandlePrivateAsync(long userId, string senderName, long messageId, string messageText)
         {
             await _handleLock.WaitAsync();
             try
@@ -399,18 +740,21 @@ namespace PeakRoomStatus
                 bool bypass = OneBotPolicy.IsBypass(userId);
                 if (!bypass && !CheckService.TryAcquireAccountSlot("qq:" + userId, out int retryAfter))
                 {
-                    await SendPrivateTextAsync(userId, messageId, AccountCooldownReply(retryAfter));
+                    await SendPrivateTextAsync(userId, messageId, AccountCooldownReply(retryAfter, userId, senderName, messageId));
                     return;
                 }
 
-                var codes = ExtractRoomCodes(messageText);
-                bool direct = codes.Count > 0;
-                if (!direct)
-                    codes = SnapshotCodes(_privateCodes, userId);
+                var directRefs = ExtractRoomCodes(messageText)
+                    .Select(c => new CodeRef { Code = c, SenderId = userId, SenderName = senderName, MessageId = messageId }).ToList();
+                bool direct = directRefs.Count > 0;
+                var codeRefs = direct ? directRefs : SnapshotCodes(_privateCodes, userId);
 
-                var (actives, total, notice) = await CheckCodesAsync(codes, priority: bypass);
-                string singleCode = direct && codes.Count == 1 ? codes[0] : "";
-                await SendPrivateTextAsync(userId, messageId, notice ?? BuildReply(actives, total, direct, singleCode));
+                var (actives, total, notice) = await CheckCodesAsync(codeRefs, priority: bypass);
+                string singleCode = direct && codeRefs.Count == 1 ? codeRefs[0].Code : "";
+                string replyText = notice != null
+                    ? FormatQuerier(notice, userId, senderName, messageId)
+                    : BuildReply(actives, total, direct, singleCode, userId, senderName, messageId);
+                await SendPrivateTextAsync(userId, messageId, replyText);
             }
             catch (Exception ex)
             {
@@ -426,7 +770,23 @@ namespace PeakRoomStatus
         {
             public string Code = "";
             public int Players = -1;
+            public int MaxPlayers = -1;
             public bool Full;
+            public long SenderId;
+            public string SenderName = "";
+            public bool HasAscent;
+            public int Ascent = -1;
+            public bool HasRunSettings;
+            public bool RunSettingsCustom;
+            public bool HasMap;
+            public int MapSegment = -1;
+            public bool HasScene;
+            public string SceneName = "";
+            public long SenderMessageId;
+            public bool HasRotation;
+            public int RotationIndex = -1;
+            public string[] Biomes = Array.Empty<string>();
+            public string[] BiomeVariants = Array.Empty<string>();
         }
 
         private static string CooldownText(double seconds)
@@ -435,97 +795,285 @@ namespace PeakRoomStatus
             return seconds.ToString("0.#") + " 秒";
         }
 
-        private static string AccountCooldownReply(int retryAfter)
-            => ReplySettings.Format(ReplySettings.AccountCooldown,
-                "cooldown", CooldownText(RoomSettings.AccountCooldownSeconds), "retry", retryAfter.ToString());
-
-        private static string GroupCooldownReply(int retryAfter)
-            => ReplySettings.Format(ReplySettings.GroupCooldown,
-                "cooldown", CooldownText(RoomSettings.GroupMultiCooldownSeconds), "retry", retryAfter.ToString());
-
-        private async Task<(List<ActiveRoom> actives, int total, string? notice)> CheckCodesAsync(List<string> codes, bool priority = false)
+        private static string SenderDisplay(string? name, long id)
         {
-            var distinct = codes.Distinct().Take(MaxCodesPerQuery).ToList();
+            if (!string.IsNullOrEmpty(name)) return name!;
+            return id > 0 ? id.ToString() : "";
+        }
 
-            // 死码一旦进过负缓存：不再查询，只查其余码
-            var toQuery = new List<string>();
-            foreach (var c in distinct)
-                if (!CheckService.IsDeadCodeCached(c)) toQuery.Add(c);
+        /// <summary>给通用模板（冷却/拥堵等，没有房间上下文）补上查询者/发送者占位符。</summary>
+        private static string FormatQuerier(string template, long querierId, string querierName, long querierMessageId = 0)
+        {
+            string qName = SenderDisplay(querierName, querierId);
+            string qId = querierId > 0 ? querierId.ToString() : "";
+            return ReplySettings.Format(template,
+                "querier", qName, "querierId", qId, "querierName", querierName ?? "",
+                "sender", qName, "senderId", qId, "senderName", querierName ?? "",
+                "at:querier", querierId > 0 ? "{at:" + querierId + "}" : "",
+                "reply:querier", querierMessageId > 0 ? "{reply:" + querierMessageId + "}" : "");
+        }
 
-            async Task<(string code, RoomCheckResult? r)> CheckOneAsync(string code)
+        private static string AccountCooldownReply(int retryAfter, long querierId, string querierName, long querierMessageId = 0)
+            => FormatQuerier(ReplySettings.Format(ReplySettings.AccountCooldown,
+                "cooldown", CooldownText(RoomSettings.AccountCooldownSeconds), "retry", retryAfter.ToString()), querierId, querierName, querierMessageId);
+
+        private static string GroupCooldownReply(int retryAfter, long querierId, string querierName, long querierMessageId = 0)
+            => FormatQuerier(ReplySettings.Format(ReplySettings.GroupCooldown,
+                "cooldown", CooldownText(RoomSettings.GroupMultiCooldownSeconds), "retry", retryAfter.ToString()), querierId, querierName, querierMessageId);
+
+        private async Task<(List<ActiveRoom> actives, int total, string? notice)> CheckCodesAsync(List<CodeRef> codeRefs, bool priority = false)
+        {
+            var distinct = new List<CodeRef>();
+            var seen = new HashSet<string>();
+            foreach (var cr in codeRefs)
             {
-                try { return (code, await CheckService.CheckAsync(code, priority)); }
-                catch (Exception ex) { Console.WriteLine($"[onebot] 查码 {code} 失败: {ex.Message}"); return (code, null); }
+                if (seen.Add(cr.Code))
+                {
+                    distinct.Add(cr);
+                    if (distinct.Count >= MaxCodesPerQuery) break;
+                }
             }
 
-            // 所有待查码同时入队（实际并发度由「查房并发数」设置决定，默认 1 = 串行）
+            // 死码一旦进过负缓存：不再查询，只查其余码
+            var toQuery = new List<CodeRef>();
+            foreach (var cr in distinct)
+                if (!CheckService.IsDeadCodeCached(cr.Code)) toQuery.Add(cr);
+
+            async Task<(CodeRef cr, RoomCheckResult? r)> CheckOneAsync(CodeRef cr)
+            {
+                try { return (cr, await CheckService.CheckAsync(cr.Code, priority)); }
+                catch (Exception ex) { Console.WriteLine($"[onebot] 查码 {cr.Code} 失败: {ex.Message}"); return (cr, null); }
+            }
+
+            // 所有待查码同时入队（实际并发度由「查房并发数」设置决定）
             var results = await Task.WhenAll(toQuery.Select(CheckOneAsync));
             var actives = new List<ActiveRoom>();
             string? notice = null;
-            foreach (var (code, r) in results)
+            foreach (var (cr, r) in results)
             {
                 if (r == null) continue;
                 if (r.Overloaded) { notice ??= ReplySettings.Overload; continue; }
-                if (r.Alive) actives.Add(new ActiveRoom { Code = code, Players = r.PlayerCount, Full = r.Full });
+                if (!r.Alive) continue;
+                actives.Add(new ActiveRoom
+                {
+                    Code = cr.Code,
+                    Players = r.PlayerCount,
+                    MaxPlayers = r.MaxPlayers,
+                    Full = r.Full,
+                    SenderId = cr.SenderId,
+                    SenderName = cr.SenderName,
+                    HasAscent = r.HasAscent,
+                    Ascent = r.Ascent,
+                    HasRunSettings = r.HasRunSettings,
+                    RunSettingsCustom = r.RunSettingsCustom,
+                    HasMap = r.HasMap,
+                    MapSegment = r.MapSegment,
+                    HasScene = r.HasScene,
+                    SceneName = r.SceneName,
+                    SenderMessageId = cr.MessageId,
+                    HasRotation = r.HasRotation,
+                    RotationIndex = r.RotationIndex,
+                    Biomes = r.Biomes,
+                    BiomeVariants = r.BiomeVariants
+                });
             }
             return (actives, distinct.Count, notice);
         }
 
         private static string PlayersText(int players)
         {
-            // 满房人数：GameFull 不回传人数时已按 ROOMCHECK_MAX_PLAYERS（默认 4）填充
-            if (players < 0) return ReplySettings.PlayersUnknown;
+            // 人数拿不到（-1）时不显示内容；满房人数已按 ROOMCHECK_MAX_PLAYERS（默认 4）填充
+            if (players < 0) return "";
             return players + "人";
         }
 
-        private static string BuildReply(List<ActiveRoom> actives, int total, bool direct, string singleCode)
+        private static List<string> BaseVars(long querierId, string querierName, int count)
+        {
+            string qName = SenderDisplay(querierName, querierId);
+            string qId = querierId > 0 ? querierId.ToString() : "";
+            return new List<string>
+            {
+                "count", count.ToString(),
+                "querier", qName, "querierId", qId, "querierName", querierName ?? ""
+            };
+        }
+
+        private static string JoinList(string[]? items, bool hideable)
+        {
+            if (items == null || items.Length == 0) return "";
+            var parts = new List<string>();
+            foreach (var it in items)
+            {
+                if (string.IsNullOrEmpty(it)) continue;
+                if (hideable && Translations.IsHidden(it)) continue;
+                parts.Add(Translations.Translate(it));
+            }
+            return string.Join("/", parts);
+        }
+
+        private static List<string> RoomVars(ActiveRoom a, long querierId, string querierName, int count, long querierMessageId = 0)
+        {
+            var kv = BaseVars(querierId, querierName, count);
+            AddRoomVars(kv, a.Code, a.Players, a.SenderId, a.SenderName,
+                a.HasAscent, a.Ascent, a.HasRunSettings, a.RunSettingsCustom, a.HasMap, a.MapSegment,
+                a.HasScene, a.SceneName, a.Biomes, a.BiomeVariants, a.RotationIndex,
+                querierId, querierMessageId, a.SenderMessageId, a.MaxPlayers);
+            return kv;
+        }
+
+        private static void AddRoomVars(List<string> kv, string code, int players, long senderId, string senderName,
+            bool hasAscent, int ascent, bool hasRunSettings, bool runSettingsCustom, bool hasMap, int mapSegment,
+            bool hasScene = false, string sceneName = "", string[]? biomes = null, string[]? variants = null, int rotationIndex = -1,
+            long querierId = 0, long querierMessageId = 0, long senderMessageId = 0, int maxPlayers = -1)
+        {
+            string sName = SenderDisplay(senderName, senderId);
+            string sId = senderId > 0 ? senderId.ToString() : "";
+            // 场景是机场（大厅）时不输出地图段/难度相关参数：{map}/{mapRaw}/{ascent}/{difficulty}/{customRun}/{runSettings} 都为空
+            bool inAirport = hasScene && string.Equals(sceneName, "Airport", StringComparison.OrdinalIgnoreCase);
+            bool mapAvail = hasMap && !inAirport;
+            bool ascentAvail = hasAscent && !inAirport;
+            bool rsAvail = hasRunSettings && !inAirport;
+            string rawMap = mapAvail ? PeakGameData.SegmentName(mapSegment) : "";
+            string rawScene = hasScene && !string.IsNullOrEmpty(sceneName) ? sceneName : "";
+            kv.Add("code"); kv.Add(code);
+            kv.Add("players"); kv.Add(players >= 0 ? players.ToString() : "");
+            kv.Add("playersText"); kv.Add(PlayersText(players));
+            kv.Add("maxPlayers"); kv.Add(maxPlayers > 0 ? maxPlayers.ToString() : "");
+            kv.Add("maxPlayersText"); kv.Add(maxPlayers > 0 ? maxPlayers + "人" : "");
+            // {PlayerNumber} = 当前人数/人数上限（如 4/20）；任一条件不满足时回「未知」
+            string playerNumber = (players >= 0 && maxPlayers > 0) ? players + "/" + maxPlayers : "未知";
+            kv.Add("PlayerNumber"); kv.Add(playerNumber);
+            kv.Add("playernumber"); kv.Add(playerNumber);
+            kv.Add("sender"); kv.Add(sName);
+            kv.Add("senderId"); kv.Add(sId);
+            kv.Add("senderName"); kv.Add(senderName ?? "");
+            kv.Add("ascent"); kv.Add(ascentAvail ? PeakGameData.AscentText(true, ascent) : "");
+            kv.Add("difficulty"); kv.Add(ascentAvail ? Translations.Translate(PeakGameData.DifficultyText(true, ascent)) : "");
+            kv.Add("customRun"); kv.Add(!rsAvail ? "" : (runSettingsCustom ? "是" : "否"));
+            kv.Add("runSettings"); kv.Add(rsAvail ? PeakGameData.RunSettingsText(true, runSettingsCustom) : "");
+            kv.Add("map"); kv.Add(mapAvail ? Translations.Translate(rawMap) : "");
+            kv.Add("mapRaw"); kv.Add(rawMap);
+            kv.Add("scene"); kv.Add(hasScene && !string.IsNullOrEmpty(sceneName) ? Translations.Translate(rawScene) : "");
+            kv.Add("sceneRaw"); kv.Add(rawScene);
+            kv.Add("rotationIndex"); kv.Add(rotationIndex >= 0 ? rotationIndex.ToString() : "");
+            kv.Add("biomes"); kv.Add(JoinList(biomes, hideable: true));
+            kv.Add("biomesRaw"); kv.Add(biomes == null ? "" : string.Join("/", biomes));
+            kv.Add("variants"); kv.Add(JoinList(variants, hideable: false));
+            kv.Add("variantsRaw"); kv.Add(variants == null ? "" : string.Join("/", variants));
+            // 消息段标记与人的搭配：{at:querier}/{reply:querier} 指向查询者，{at:sender}/{reply:sender} 指向该房间码发送者
+            kv.Add("at:querier"); kv.Add(querierId > 0 ? "{at:" + querierId + "}" : "");
+            kv.Add("reply:querier"); kv.Add(querierMessageId > 0 ? "{reply:" + querierMessageId + "}" : "");
+            kv.Add("at:sender"); kv.Add(senderId > 0 ? "{at:" + senderId + "}" : "");
+            kv.Add("reply:sender"); kv.Add(senderMessageId > 0 ? "{reply:" + senderMessageId + "}" : "");
+        }
+
+        private static string BuildReply(List<ActiveRoom> actives, int total, bool direct, string singleCode,
+            long querierId, string querierName, long querierMessageId = 0)
         {
             // 只显示人数，不显示「已满」字样；消息本身直接带且只带一个房间码时回单码文案
             if (direct && total == 1)
             {
                 if (actives.Count != 1)
-                    return ReplySettings.Format(ReplySettings.SingleDead, "code", singleCode);
+                {
+                    var kv = BaseVars(querierId, querierName, total);
+                    AddRoomVars(kv, singleCode, -1, querierId, querierName, false, -1, false, false, false, -1,
+                        querierId: querierId, querierMessageId: querierMessageId, senderMessageId: querierMessageId);
+                    return ReplySettings.Format(ReplySettings.SingleDead, kv.ToArray());
+                }
                 var a = actives[0];
-                return ReplySettings.Format(ReplySettings.SingleAlive,
-                    "code", a.Code, "players", a.Players >= 0 ? a.Players.ToString() : "?",
-                    "playersText", PlayersText(a.Players));
+                return ReplySettings.Format(ReplySettings.SingleAlive, RoomVars(a, querierId, querierName, total, querierMessageId).ToArray());
             }
 
             if (actives.Count > 0)
             {
-                var sb = new StringBuilder(ReplySettings.Format(ReplySettings.ActiveHeader, "count", actives.Count.ToString()));
+                var sb = new StringBuilder(ReplySettings.Format(ReplySettings.ActiveHeader, BaseVars(querierId, querierName, actives.Count).ToArray()));
                 foreach (var a in actives)
-                    sb.Append('\n').Append(ReplySettings.Format(ReplySettings.ActiveLine,
-                        "code", a.Code, "players", a.Players >= 0 ? a.Players.ToString() : "?",
-                        "playersText", PlayersText(a.Players)));
+                    sb.Append('\n').Append(ReplySettings.Format(ReplySettings.ActiveLine, RoomVars(a, querierId, querierName, actives.Count, querierMessageId).ToArray()));
                 return sb.ToString();
             }
-            return ReplySettings.NoActive;
+            return ReplySettings.Format(ReplySettings.NoActive, BaseVars(querierId, querierName, 0).ToArray());
         }
 
         // ---------- 发送 ----------
 
+        private static Dictionary<string, object?> ReplySeg(long messageId)
+            => new() { ["type"] = "reply", ["data"] = new Dictionary<string, object?> { ["id"] = messageId.ToString() } };
+
+        private static Dictionary<string, object?> AtSeg(long qq)
+            => new() { ["type"] = "at", ["data"] = new Dictionary<string, object?> { ["qq"] = qq.ToString() } };
+
+        private static Dictionary<string, object?> TextSeg(string text)
+            => new() { ["type"] = "text", ["data"] = new Dictionary<string, object?> { ["text"] = text } };
+
+        /// <summary>
+        /// 把渲染好的文本切成 OneBot 消息段。默认（没有显式标记）：群聊 = 引用 + @触发者 + 换行+文本，私聊 = 引用 + 文本；
+        /// 模板里出现以下标记则按位置插入对应段（不再自动加默认的引用和@）：
+        ///   {reply} 引用触发消息；{reply:消息ID} 引用指定消息（如 {reply:sender} 渲染后变成这个）；
+        ///   {at} @触发者；{at:QQ号} @指定人（如 {at:sender}）。
+        /// </summary>
+        private static List<object> BuildMessageSegments(string? text, long userId, long messageId, bool group, bool defaultQuote)
+        {
+            text ??= "";
+            var segs = new List<object>();
+            var sb = new StringBuilder();
+            int pos = 0;
+            while (pos < text.Length)
+            {
+                int best = -1, kind = 0, end = -1;
+                long target = 0;
+
+                int r = text.IndexOf("{reply}", pos, StringComparison.OrdinalIgnoreCase);
+                if (r >= 0) { best = r; kind = 1; end = r + "{reply}".Length; target = messageId; }
+
+                int a = text.IndexOf("{at}", pos, StringComparison.OrdinalIgnoreCase);
+                if (a >= 0 && (best < 0 || a < best)) { best = a; kind = 2; end = a + "{at}".Length; target = userId; }
+
+                int aq = text.IndexOf("{at:", pos, StringComparison.OrdinalIgnoreCase);
+                if (aq >= 0)
+                {
+                    int close = text.IndexOf('}', aq);
+                    if (close > aq + 4 && long.TryParse(text.Substring(aq + 4, close - aq - 4).Trim(), out long qq) && qq > 0
+                        && (best < 0 || aq < best))
+                    {
+                        best = aq; kind = 2; end = close + 1; target = qq;
+                    }
+                }
+
+                int rq = text.IndexOf("{reply:", pos, StringComparison.OrdinalIgnoreCase);
+                if (rq >= 0)
+                {
+                    int close = text.IndexOf('}', rq);
+                    if (close > rq + 7 && long.TryParse(text.Substring(rq + 7, close - rq - 7).Trim(), out long rid) && rid != 0
+                        && (best < 0 || rq < best))
+                    {
+                        best = rq; kind = 1; end = close + 1; target = rid;
+                    }
+                }
+
+                if (best < 0)
+                {
+                    sb.Append(text, pos, text.Length - pos);
+                    break;
+                }
+                if (best > pos) sb.Append(text, pos, best - pos);
+                if (sb.Length > 0) { segs.Add(TextSeg(sb.ToString())); sb.Clear(); }
+                if (kind == 1) { if (target != 0) segs.Add(ReplySeg(target)); }
+                else { if (group && target > 0) segs.Add(AtSeg(target)); }   // 私聊不支持 @ 段，跳过
+                pos = end;
+            }
+            if (sb.Length > 0)
+            {
+                string tail = sb.ToString();
+                if (!group) tail = tail.TrimStart('\n');   // 私聊跳过 @ 段后，去掉模板前缀换行
+                if (tail.Length > 0) segs.Add(TextSeg(tail));
+            }
+            if (segs.Count == 0) segs.Add(TextSeg(""));
+            return segs;
+        }
+
         private async Task SendGroupTextAsync(long groupId, long userId, long messageId, string text, bool quote)
         {
-            var message = new List<object>();
-            if (quote && messageId != 0)
-            {
-                message.Add(new Dictionary<string, object?>
-                {
-                    ["type"] = "reply",
-                    ["data"] = new Dictionary<string, object?> { ["id"] = messageId.ToString() }
-                });
-            }
-            message.Add(new Dictionary<string, object?>
-            {
-                ["type"] = "at",
-                ["data"] = new Dictionary<string, object?> { ["qq"] = userId.ToString() }
-            });
-            message.Add(new Dictionary<string, object?>
-            {
-                ["type"] = "text",
-                ["data"] = new Dictionary<string, object?> { ["text"] = "\n" + text }
-            });
+            var message = BuildMessageSegments(text, userId, messageId, group: true, defaultQuote: quote);
 
             try
             {
@@ -547,20 +1095,7 @@ namespace PeakRoomStatus
 
         private async Task SendPrivateTextAsync(long userId, long messageId, string text)
         {
-            var message = new List<object>();
-            if (messageId != 0)
-            {
-                message.Add(new Dictionary<string, object?>
-                {
-                    ["type"] = "reply",
-                    ["data"] = new Dictionary<string, object?> { ["id"] = messageId.ToString() }
-                });
-            }
-            message.Add(new Dictionary<string, object?>
-            {
-                ["type"] = "text",
-                ["data"] = new Dictionary<string, object?> { ["text"] = text }
-            });
+            var message = BuildMessageSegments(text, userId, messageId, group: false, defaultQuote: true);
 
             try
             {

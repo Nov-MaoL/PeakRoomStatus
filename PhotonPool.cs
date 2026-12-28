@@ -16,6 +16,16 @@ namespace PeakRoomStatus
         public int PlayerCount = -1;   // 实际人数（不含探针自己），-1 = 未知
         public bool Full;
         public int MaxPlayers;
+
+        // 加入房间后从主机 RPC 抓到的附加信息（没抓到保持默认值）
+        public bool HasAscent;
+        public int Ascent = -1;            // PEAK Ascents 难度层级（0..9，-1 也有效 = 未开启）
+        public bool HasRunSettings;
+        public byte[]? RunSettingsRaw;     // RPC_SyncRunSettings 的序列化字节（RunSettingSyncData）
+        public bool HasMap;
+        public int MapSegment = -1;        // Segment 枚举值（0=Beach … 6=Void）
+        public bool HasScene;
+        public string SceneName = "";      // 房间自定义属性 curScn（主机加载的场景名，如 Level_12）
     }
 
     /// <summary>
@@ -192,11 +202,22 @@ namespace PeakRoomStatus
         private volatile bool _disposed;
         private volatile int _playerCount;
 
+        // 入房后短时间抓主机发给新玩家的 RPC（PUN event code 200）
+        private readonly object _rpcLock = new();
+        private volatile bool _captureRpc;
+        private bool _rpcAscent;
+        private bool _rpcRunSettings;
+        private bool _rpcMap;
+        private int _ascentValue = -1;
+        private byte[]? _runSettingsBytes;
+        private int _mapSegmentValue = -1;
+
         public PhotonRegionConnection(string region, string ticketHex, string steamId)
         {
             _client = new LoadBalancingClient(ConnectionProtocol.Udp);
             _target = new CallbackTarget(this);
             _client.AddCallbackTarget(_target);
+            _client.EventReceived += OnClientEvent;
             _client.AuthValues = new AuthenticationValues
             {
                 UserId = steamId,
@@ -235,6 +256,68 @@ namespace PeakRoomStatus
 
         public bool IsReady => !_disposed && _client.State == ClientState.ConnectedToMasterServer;
 
+        /// <summary>入房后等待主机 RPC（难度/自定义难度/地图）的最长时间（毫秒）；0 = 不等待（旧的立即离开行为）。</summary>
+        private static int RpcWaitMs
+        {
+            get
+            {
+                string s = (Environment.GetEnvironmentVariable("ROOMCHECK_RPC_WAIT_MS") ?? "").Trim();
+                if (s.Length == 0) return 2000;   // 参数全拿到立刻退出；拿不到时最多等 2 秒兜底
+                if (int.TryParse(s, out int v) && v >= 0) return Math.Min(v, 5000);
+                return 2000;
+            }
+        }
+
+        private void StopCapture()
+        {
+            lock (_rpcLock) { _captureRpc = false; }
+        }
+
+        // PUN RPC 事件：code=200，CustomData 是 Hashtable（0=viewID，1=prefix，3=方法名（字符串），4=object[] 参数，5=快捷索引）
+        private void OnClientEvent(EventData ev)
+        {
+            try
+            {
+                if (!_captureRpc || ev == null || ev.Code != 200) return;
+                var rpc = PunRpcMessage.TryParse(ev.Code, ev.CustomData);
+                if (rpc == null) return;
+                string method = rpc.Method;
+                object[] args = rpc.Args;
+                if ((Environment.GetEnvironmentVariable("ROOMCHECK_RPC_DEBUG") ?? "") == "1")
+                {
+                    string argDesc = args.Length == 0 ? "(none)" : string.Join(",", Array.ConvertAll(args, a => a == null ? "null" : (a.GetType().Name + ":" + (a is byte[] ba ? ("len=" + ba.Length) : a.ToString()))));
+                    Console.WriteLine($"[rpc] {method} args=[{argDesc}]");
+                }
+                if (args.Length == 0) return;
+
+                switch (method)
+                {
+                    case "RPC_SyncAscent":
+                        if (TryInt(args[0], out int ascent))
+                            lock (_rpcLock) { _ascentValue = ascent; _rpcAscent = true; }
+                        break;
+                    case "RPC_SyncRunSettings":
+                        if (args[0] is byte[] bytes && bytes.Length >= 3)
+                            lock (_rpcLock) { _runSettingsBytes = bytes; _rpcRunSettings = true; }
+                        break;
+                    case "RPC_NewPlayerSpawn":
+                    case "RPC_ReconnectingPlayerSpawn":
+                    case "RPC_MiniRunPlayerSpawn":
+                        if (TryInt(args[0], out int seg))
+                            lock (_rpcLock) { _mapSegmentValue = seg; _rpcMap = true; }
+                        break;
+                }
+            }
+            catch { }
+        }
+
+        private static bool TryInt(object? v, out int value)
+        {
+            value = 0;
+            if (v == null) return false;
+            try { value = Convert.ToInt32(v); return true; } catch { return false; }
+        }
+
         public async Task<RoomProbeOutcome> JoinRoomAsync(string code, TimeSpan timeout)
         {
             try
@@ -259,49 +342,145 @@ namespace PeakRoomStatus
                 _failCode = 0;
                 _failMessage = null;
 
+                lock (_rpcLock)
+                {
+                    _rpcAscent = _rpcRunSettings = _rpcMap = false;
+                    _ascentValue = -1;
+                    _runSettingsBytes = null;
+                    _mapSegmentValue = -1;
+                    _captureRpc = true;
+                }
+
                 bool sent;
                 lock (_sync) { sent = _client.OpJoinRoom(new EnterRoomParams { RoomName = code }); }
                 if (!sent)
+                {
+                    StopCapture();
                     return new RoomProbeOutcome { ExitCode = 3, Detail = "OpJoinRoom 调用失败", NeedReset = true };
+                }
 
                 sw.Restart();
+                bool joinedSeen = false;
+                long joinedAtMs = 0;
+                int rpcWaitMs = RpcWaitMs;
                 while (true)
                 {
                     if (_authFailed != null)
+                    {
+                        StopCapture();
                         return new RoomProbeOutcome { ExitCode = 3, Detail = "认证失败: " + _authFailed, NeedReset = true };
+                    }
 
                     if (_joined)
                     {
+                        if (!joinedSeen)
+                        {
+                            joinedSeen = true;
+                            joinedAtMs = sw.ElapsedMilliseconds;
+                        }
+                        long waited = sw.ElapsedMilliseconds - joinedAtMs;
+                        bool baseReady, allReady;
+                        lock (_rpcLock)
+                        {
+                            baseReady = _rpcAscent && _rpcRunSettings;
+                            allReady = baseReady && _rpcMap;
+                        }
+
+                        // 等主机发来的难度(RPC_SyncAscent)、自定义设置(RPC_SyncRunSettings)、地图(RPC_NewPlayerSpawn 等)；
+                        // 三项全拿到立即退出（不等满）；拿不全才等到 RpcWaitMs（默认 1000ms）兜底；ROOMCHECK_RPC_WAIT_MS=0 完全不等待
+                        bool shouldWait = rpcWaitMs > 0 && waited < rpcWaitMs && !allReady;
+                        if (shouldWait)
+                        {
+                            await Task.Delay(5);
+                            continue;
+                        }
+
                         int players = Math.Max(0, _playerCount - 1);   // 假客户端自己不算
+                        string sceneName = "";
+                        try
+                        {
+                            var props = _client.CurrentRoom?.CustomProperties;
+                            if (props != null && props.TryGetValue("curScn", out object? scn) && scn != null)
+                                sceneName = scn.ToString() ?? "";
+                            if ((Environment.GetEnvironmentVariable("ROOMCHECK_RPC_DEBUG") ?? "") == "1" && props != null)
+                            {
+                                var parts = new List<string>();
+                                foreach (var kv in props) parts.Add($"{kv.Key}={kv.Value}({kv.Value?.GetType().Name})");
+                                Console.WriteLine("[roomprops] " + string.Join("; ", parts));
+                            }
+                        }
+                        catch { }
+                        RoomProbeOutcome outcome;
+                        lock (_rpcLock)
+                        {
+                            _captureRpc = false;
+                            outcome = new RoomProbeOutcome
+                            {
+                                ExitCode = 0,
+                                NeedReset = false,
+                                PlayerCount = players,
+                                Full = false,
+                                MaxPlayers = _client.CurrentRoom?.MaxPlayers ?? 0,
+                                HasAscent = _rpcAscent,
+                                Ascent = _ascentValue,
+                                HasRunSettings = _rpcRunSettings,
+                                RunSettingsRaw = _runSettingsBytes,
+                                HasMap = _rpcMap,
+                                MapSegment = _mapSegmentValue,
+                                HasScene = sceneName.Length > 0,
+                                SceneName = sceneName
+                            };
+                        }
+                        outcome.Detail = BuildAliveDetail(outcome);
                         lock (_sync) { try { _client.OpLeaveRoom(false); } catch { } }
                         // 不等重连回 Master 完成：后台泵会处理，下一次查询在开头等 Master 就绪
-                        return new RoomProbeOutcome
-                        {
-                            ExitCode = 0,
-                            Detail = $"房间存活（成功加入，已立即断开）；当前人数={players}",
-                            NeedReset = false,
-                            PlayerCount = players,
-                            Full = false,
-                            MaxPlayers = _client.CurrentRoom?.MaxPlayers ?? 0
-                        };
+                        return outcome;
                     }
 
                     if (_joinFailed)
+                    {
+                        StopCapture();
                         return MapJoinFailure((short)_failCode, _failMessage ?? "");
+                    }
 
                     if (_client.State == ClientState.Disconnected)
+                    {
+                        StopCapture();
                         return new RoomProbeOutcome { ExitCode = 3, Detail = "连接断开（state=" + _client.State + "）", NeedReset = true };
+                    }
 
                     if (sw.Elapsed > timeout)
+                    {
+                        StopCapture();
                         return new RoomProbeOutcome { ExitCode = 3, Detail = $"超时（state={_client.State}）", NeedReset = true };
+                    }
 
                     await Task.Delay(5);
                 }
             }
             catch (Exception ex)
             {
+                StopCapture();
                 return new RoomProbeOutcome { ExitCode = 3, Detail = "查询异常: " + ex.Message, NeedReset = true };
             }
+        }
+
+        private static string BuildAliveDetail(RoomProbeOutcome o)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.Append($"房间存活（成功加入，已立即断开）；当前人数={o.PlayerCount}");
+            if (o.MaxPlayers > 0) sb.Append($"；人数上限={o.MaxPlayers}");
+            bool inAirport = o.HasScene && string.Equals(o.SceneName, "Airport", StringComparison.OrdinalIgnoreCase);
+            // 机场（大厅）场景：难度层级、自定义难度、地图段都不输出
+            if (!inAirport && o.HasAscent) sb.Append($"；难度层级={o.Ascent}（{PeakGameData.DifficultyText(true, o.Ascent)}）");
+            if (!inAirport && o.HasMap) sb.Append($"；地图={PeakGameData.SegmentName(o.MapSegment)}");
+            if (o.HasScene) sb.Append($"；场景={o.SceneName}");
+            if (!inAirport && o.HasRunSettings)
+            {
+                var rs = PeakGameData.ParseRunSettings(o.RunSettingsRaw);
+                if (rs.Ok) sb.Append(rs.IsCustom ? "；自定义难度=是" : "；自定义难度=否");
+            }
+            return sb.ToString();
         }
 
         private static RoomProbeOutcome MapJoinFailure(short returnCode, string message)
@@ -346,6 +525,7 @@ namespace PeakRoomStatus
             try { if (!_pumpTask.Wait(1000)) { } } catch { }
             lock (_sync)
             {
+                try { _client.EventReceived -= OnClientEvent; } catch { }
                 try { _client.RemoveCallbackTarget(_target); } catch { }
                 try { _client.Disconnect(); } catch { }
             }
