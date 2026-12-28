@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -523,6 +523,7 @@ namespace PeakRoomStatus
         }
 
         // 同一张票 50 秒内复用，避免每次查房都重新向 Steam 要票（约 0.6s/次）
+        private readonly SemaphoreSlim _ticketLock = new(1, 1);
         private string? _ticketHex;
         private long _ticketAtMs;
         private uint _ticketAppId;
@@ -530,16 +531,22 @@ namespace PeakRoomStatus
 
         public async Task<string> GetTicketHexAsync(uint appId)
         {
-            if (_ticketHex != null && _ticketAppId == appId && Environment.TickCount64 - _ticketAtMs < TicketCacheTtlMs)
-                return _ticketHex;
+            // 并调查房时同一账号的多个查询会同时取票：串行化，避免 Dispose/覆盖 _ticketInfo 竞争
+            await _ticketLock.WaitAsync();
+            try
+            {
+                if (_ticketHex != null && _ticketAppId == appId && Environment.TickCount64 - _ticketAtMs < TicketCacheTtlMs)
+                    return _ticketHex;
 
-            using var wt = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            try { _ticketInfo?.Dispose(); } catch { }
-            _ticketInfo = await _authTicket.GetAuthSessionTicket(appId).WaitAsync(wt.Token);
-            _ticketHex = Convert.ToHexString(_ticketInfo.Ticket).ToLowerInvariant();
-            _ticketAtMs = Environment.TickCount64;
-            _ticketAppId = appId;
-            return _ticketHex;
+                using var wt = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                try { _ticketInfo?.Dispose(); } catch { }
+                _ticketInfo = await _authTicket.GetAuthSessionTicket(appId).WaitAsync(wt.Token);
+                _ticketHex = Convert.ToHexString(_ticketInfo.Ticket).ToLowerInvariant();
+                _ticketAtMs = Environment.TickCount64;
+                _ticketAppId = appId;
+                return _ticketHex;
+            }
+            finally { _ticketLock.Release(); }
         }
 
         private static string Env(string name)

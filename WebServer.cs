@@ -1014,6 +1014,7 @@ namespace PeakRoomStatus
                 deadCacheTtlSeconds = RoomSettings.DeadCacheTtlSeconds,
                 codeCacheTtlSeconds = RoomSettings.CodeCacheTtlSeconds,
                 adminSessionDays = RoomSettings.AdminSessionDays,
+                checkConcurrency = RoomSettings.CheckConcurrency,
             };
         }
 
@@ -1027,12 +1028,17 @@ namespace PeakRoomStatus
 
             var form = await ReadFormAsync(ctx);
             var values = new Dictionary<string, double>();
-            foreach (var key in new[] { "queueWaitSeconds", "accountCooldownSeconds", "groupMultiCooldownSeconds", "deadCacheTtlSeconds", "codeCacheTtlSeconds", "adminSessionDays" })
+            foreach (var key in new[] { "queueWaitSeconds", "accountCooldownSeconds", "groupMultiCooldownSeconds", "deadCacheTtlSeconds", "codeCacheTtlSeconds", "adminSessionDays", "checkConcurrency" })
             {
                 if (!TryField(form, key, out string raw, out string err))
                 {
                     await WriteJsonAsync(ctx, new { error = err });
                     return;
+                }
+                if (key == "checkConcurrency" && raw.Trim().Length == 0)
+                {
+                    values[key] = RoomSettings.CheckConcurrency;   // 兼容旧客户端：没传则保持当前并发数
+                    continue;
                 }
                 if (!double.TryParse(raw.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v))
                 {
@@ -1048,10 +1054,11 @@ namespace PeakRoomStatus
                 values["groupMultiCooldownSeconds"],
                 values["deadCacheTtlSeconds"],
                 values["codeCacheTtlSeconds"],
-                values["adminSessionDays"]);
+                values["adminSessionDays"],
+                values["checkConcurrency"]);
             if (!ok)
             {
-                await WriteJsonAsync(ctx, new { error = "数值不合法：等待超时/缓存 TTL/会话天数必须 > 0，冷却时间必须 ≥ 0" });
+                await WriteJsonAsync(ctx, new { error = "数值不合法：等待超时/缓存 TTL/会话天数必须 > 0，冷却时间必须 ≥ 0，并发数 1~50" });
                 return;
             }
             await WriteJsonAsync(ctx, SettingsJson());

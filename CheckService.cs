@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -44,14 +44,27 @@ namespace PeakRoomStatus
         private static readonly object BalanceLock = new();
         private static readonly Dictionary<string, double> BalanceCurrent = new();
 
-        // 串行查询队列（FIFO）：一次只处理一个查询；排队等超过阈值直接返回拥堵
+        // 查询队列：最多同时处理 RoomSettings.CheckConcurrency 个查询（默认 1 = 串行）；
+        // FIFO 排队，priority 插到队首；排队超时返回 Overloaded。每个并发槽有自己的 Photon 连接。
         private static readonly object QueueLock = new();
         private static readonly LinkedList<QueueEntry> WaitQueue = new();
-        private static bool _queueBusy;
+        private static int _queueRunning;
+        private static readonly HashSet<int> BusySlots = new();
+        private static int _slotCounter = 1000;
 
         private sealed class QueueEntry
         {
-            public readonly TaskCompletionSource<bool> Signal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource<int> Signal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        private static int TakeSlotLocked()
+        {
+            int max = RoomSettings.CheckConcurrency;
+            for (int i = 0; i < max; i++)
+                if (BusySlots.Add(i)) return i;
+            int slot = _slotCounter++;
+            BusySlots.Add(slot);
+            return slot;
         }
 
         private static readonly object AccountLock = new();
@@ -90,45 +103,44 @@ namespace PeakRoomStatus
             }
         }
 
-        private static async Task<bool> AcquireQueueAsync(TimeSpan maxWait, bool priority = false)
+        private static async Task<int> AcquireQueueAsync(TimeSpan maxWait, bool priority = false)
         {
             QueueEntry entry;
             lock (QueueLock)
             {
-                if (!_queueBusy)
+                if (_queueRunning < RoomSettings.CheckConcurrency && WaitQueue.Count == 0)
                 {
-                    _queueBusy = true;
-                    return true;
+                    _queueRunning++;
+                    return TakeSlotLocked();
                 }
                 entry = new QueueEntry();
-                if (priority) WaitQueue.AddFirst(entry);   // 免排队账号插队
+                if (priority) WaitQueue.AddFirst(entry);   // Web / 免排队账号插队
                 else WaitQueue.AddLast(entry);
             }
 
             var winner = await Task.WhenAny(entry.Signal.Task, Task.Delay(maxWait));
-            if (winner == entry.Signal.Task) return true;
+            if (winner == entry.Signal.Task) return entry.Signal.Task.Result;
 
             lock (QueueLock)
             {
-                if (entry.Signal.Task.IsCompletedSuccessfully) return true;   // 刚好轮到
+                if (entry.Signal.Task.IsCompletedSuccessfully) return entry.Signal.Task.Result;   // 刚好轮到
                 WaitQueue.Remove(entry);
-                return false;
+                return -1;
             }
         }
 
-        private static void ReleaseQueue()
+        private static void ReleaseQueue(int slot)
         {
             lock (QueueLock)
             {
+                _queueRunning--;
+                BusySlots.Remove(slot);
                 if (WaitQueue.Count > 0)
                 {
                     var entry = WaitQueue.First!.Value;
                     WaitQueue.RemoveFirst();
-                    entry.Signal.TrySetResult(true);
-                }
-                else
-                {
-                    _queueBusy = false;
+                    _queueRunning++;
+                    entry.Signal.TrySetResult(TakeSlotLocked());
                 }
             }
         }
@@ -403,7 +415,8 @@ namespace PeakRoomStatus
 
             string region = Program.RegionForCode(c);
 
-            if (!await AcquireQueueAsync(TimeSpan.FromSeconds(RoomSettings.QueueWaitSeconds), priority))
+            int slot = await AcquireQueueAsync(TimeSpan.FromSeconds(RoomSettings.QueueWaitSeconds), priority);
+            if (slot < 0)
             {
                 return new RoomCheckResult
                 {
@@ -455,7 +468,7 @@ namespace PeakRoomStatus
                         long ticketMs = swTicket.ElapsedMilliseconds;
 
                         var swPhoton = Stopwatch.StartNew();
-                        var outcome = await PhotonPool.CheckAsync(acct.Id, region, c,
+                        var outcome = await PhotonPool.CheckAsync(acct.Id, region, slot, c,
                             () => session.GetTicketHexAsync(3527290), session.SteamId!.ToString());
                         long photonMs = swPhoton.ElapsedMilliseconds;
 
@@ -504,7 +517,7 @@ namespace PeakRoomStatus
                     TotalMs = swTotal.ElapsedMilliseconds
                 };
             }
-            finally { ReleaseQueue(); }
+            finally { ReleaseQueue(slot); }
         }
     }
 }

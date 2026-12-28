@@ -239,6 +239,7 @@
           <label>失效房间码负缓存 TTL（秒）<input name="deadCacheTtlSeconds" type="number" step="any" min="1" required></label>
           <label>聊天房间码缓存 TTL（秒）<input name="codeCacheTtlSeconds" type="number" step="any" min="1" required></label>
           <label>管理员登录会话（天）<input name="adminSessionDays" type="number" step="any" min="0.01" required></label>
+          <label>查房并发数（1~50，默认 1 = 串行）<input name="checkConcurrency" type="number" step="1" min="1" max="50" required></label>
         </div>
         <button type="submit" class="primary">保存时间限制</button>
       </form>
@@ -614,7 +615,7 @@ async function loadSettings() {
     const j = await r.json();
     if (j.error) { $('settingsStatus').textContent = j.error; return; }
     const f = $('settingsForm');
-    for (const k of ['queueWaitSeconds', 'accountCooldownSeconds', 'groupMultiCooldownSeconds', 'deadCacheTtlSeconds', 'codeCacheTtlSeconds', 'adminSessionDays']) f[k].value = j[k];
+    for (const k of ['queueWaitSeconds', 'accountCooldownSeconds', 'groupMultiCooldownSeconds', 'deadCacheTtlSeconds', 'codeCacheTtlSeconds', 'adminSessionDays', 'checkConcurrency']) f[k].value = j[k];
     $('settingsStatus').textContent = '';
   } catch (e) { $('settingsStatus').textContent = '获取设置失败: ' + e; }
 }
@@ -625,7 +626,7 @@ $('settingsForm').addEventListener('submit', async ev => {
     const r = await postEnc('/api/settings', {
       queueWaitSeconds: f.get('queueWaitSeconds'), accountCooldownSeconds: f.get('accountCooldownSeconds'),
       groupMultiCooldownSeconds: f.get('groupMultiCooldownSeconds'), deadCacheTtlSeconds: f.get('deadCacheTtlSeconds'),
-      codeCacheTtlSeconds: f.get('codeCacheTtlSeconds'), adminSessionDays: f.get('adminSessionDays')
+      codeCacheTtlSeconds: f.get('codeCacheTtlSeconds'), adminSessionDays: f.get('adminSessionDays'), checkConcurrency: f.get('checkConcurrency')
     });
     if (r.error) { $('settingsStatus').textContent = r.error; return; }
     $('settingsStatus').textContent = '已保存并立即生效';

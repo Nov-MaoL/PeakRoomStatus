@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
@@ -25,32 +25,67 @@ namespace PeakRoomStatus
     /// </summary>
     internal static class PhotonPool
     {
-        // key = accountKey + "|" + region（多账号：每个账号每个区域各保留一条连接）
+        // key = accountKey + "|" + slot + "|" + region（并发槽各自一条连接；多账号同账号不同槽互不干扰）
+        private static readonly object PoolLock = new();
         private static readonly Dictionary<string, PhotonRegionConnection> Conns = new();
+        // Photon 客户端库创建/连接不是并发安全的：新建连接时串行化（已有连接并发使用不受影响）
+        private static readonly SemaphoreSlim CreateLock = new(1, 1);
 
         public static async Task<RoomProbeOutcome> CheckAsync(
-            string accountKey, string region, string code, Func<Task<string>> ticketProvider, string steamId)
+            string accountKey, string region, int slot, string code, Func<Task<string>> ticketProvider, string steamId)
         {
-            string key = accountKey + "|" + region;
+            string key = accountKey + "|" + slot + "|" + region;
             for (int attempt = 0; attempt < 2; attempt++)
             {
-                if (!Conns.TryGetValue(key, out var conn) || conn.IsDead)
+                PhotonRegionConnection? conn;
+                bool needCreate;
+                lock (PoolLock)
                 {
-                    if (conn != null)
+                    if (Conns.TryGetValue(key, out conn) && conn.IsDead)
                     {
                         try { conn.Dispose(); } catch { }
                         Conns.Remove(key);
+                        conn = null;
                     }
-                    conn = new PhotonRegionConnection(region, await ticketProvider(), steamId);
-                    Conns[key] = conn;
+                    needCreate = conn == null;
                 }
 
-                var outcome = await conn.JoinRoomAsync(code, TimeSpan.FromSeconds(15));
+                if (needCreate)
+                {
+                    await CreateLock.WaitAsync();
+                    try
+                    {
+                        lock (PoolLock)
+                        {
+                            if (Conns.TryGetValue(key, out var existing) && !existing.IsDead)
+                            {
+                                conn = existing;
+                                needCreate = false;
+                            }
+                        }
+                        if (needCreate)
+                        {
+                            var ticket = await ticketProvider();
+                            var fresh = new PhotonRegionConnection(region, ticket, steamId);
+                            lock (PoolLock) { Conns[key] = fresh; }
+                            conn = fresh;
+                        }
+                    }
+                    finally { CreateLock.Release(); }
+                }
+
+                var outcome = await conn!.JoinRoomAsync(code, TimeSpan.FromSeconds(15));
                 if (!outcome.NeedReset)
                     return outcome;
 
-                try { conn.Dispose(); } catch { }
-                Conns.Remove(key);
+                lock (PoolLock)
+                {
+                    if (Conns.TryGetValue(key, out var cur) && ReferenceEquals(cur, conn))
+                    {
+                        Conns.Remove(key);
+                        try { cur.Dispose(); } catch { }
+                    }
+                }
                 if (attempt == 1) return outcome;
             }
 
@@ -59,25 +94,38 @@ namespace PeakRoomStatus
 
         public static void ResetAll()
         {
-            foreach (var c in Conns.Values)
+            List<PhotonRegionConnection> all;
+            lock (PoolLock)
+            {
+                all = new List<PhotonRegionConnection>(Conns.Values);
+                Conns.Clear();
+            }
+            foreach (var c in all)
             {
                 try { c.Dispose(); } catch { }
             }
-            Conns.Clear();
         }
 
         /// <summary>只重置某个账号的 Photon 连接（其它账号连接保留）。</summary>
         public static void ResetAccount(string accountKey)
         {
             string prefix = accountKey + "|";
-            var keys = new List<string>();
-            foreach (var k in Conns.Keys)
-                if (k.StartsWith(prefix, StringComparison.Ordinal)) keys.Add(k);
-            foreach (var k in keys)
+            var removed = new List<PhotonRegionConnection>();
+            lock (PoolLock)
             {
-                if (!Conns.TryGetValue(k, out var c)) continue;
+                var keys = new List<string>();
+                foreach (var k in Conns.Keys)
+                    if (k.StartsWith(prefix, StringComparison.Ordinal)) keys.Add(k);
+                foreach (var k in keys)
+                {
+                    if (!Conns.TryGetValue(k, out var c)) continue;
+                    removed.Add(c);
+                    Conns.Remove(k);
+                }
+            }
+            foreach (var c in removed)
+            {
                 try { c.Dispose(); } catch { }
-                Conns.Remove(k);
             }
         }
     }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
@@ -19,6 +19,7 @@ namespace PeakRoomStatus
         private static double _deadCacheTtlSeconds;
         private static double _codeCacheTtlSeconds;
         private static double _adminSessionDays;
+        private static double _checkConcurrency;
 
         private sealed class Data
         {
@@ -28,6 +29,7 @@ namespace PeakRoomStatus
             public double? DeadCacheTtlSeconds { get; set; }
             public double? CodeCacheTtlSeconds { get; set; }
             public double? AdminSessionDays { get; set; }
+            public double? CheckConcurrency { get; set; }
         }
 
         public static string SettingsFile
@@ -62,6 +64,8 @@ namespace PeakRoomStatus
             double dc = EnvNum("ROOMCHECK_DEAD_TTL_SECONDS", 86400);
             double cc = EnvNum("ROOMCHECK_CODE_TTL_SECONDS", 86400);
             double ad = EnvNum("ROOMCHECK_ADMIN_SESSION_DAYS", 7);
+            double conc = EnvNum("ROOMCHECK_CONCURRENCY", 1);
+            if (conc < 1) conc = 1;
             try
             {
                 string path = SettingsFile;
@@ -76,6 +80,7 @@ namespace PeakRoomStatus
                         if (d.DeadCacheTtlSeconds is double v4 && v4 > 0) dc = v4;
                         if (d.CodeCacheTtlSeconds is double v5 && v5 > 0) cc = v5;
                         if (d.AdminSessionDays is double v6 && v6 > 0) ad = v6;
+                        if (d.CheckConcurrency is double v7 && v7 >= 1) conc = v7;
                     }
                 }
             }
@@ -86,6 +91,7 @@ namespace PeakRoomStatus
             _deadCacheTtlSeconds = dc;
             _codeCacheTtlSeconds = cc;
             _adminSessionDays = ad;
+            _checkConcurrency = Math.Clamp(conc, 1, 50);
         }
 
         public static double QueueWaitSeconds { get { lock (Gate) { EnsureLoadedLocked(); return _queueWaitSeconds; } } }
@@ -94,13 +100,15 @@ namespace PeakRoomStatus
         public static double DeadCacheTtlSeconds { get { lock (Gate) { EnsureLoadedLocked(); return _deadCacheTtlSeconds; } } }
         public static double CodeCacheTtlSeconds { get { lock (Gate) { EnsureLoadedLocked(); return _codeCacheTtlSeconds; } } }
         public static double AdminSessionDays { get { lock (Gate) { EnsureLoadedLocked(); return _adminSessionDays; } } }
+        public static int CheckConcurrency { get { lock (Gate) { EnsureLoadedLocked(); return (int)Math.Clamp(_checkConcurrency, 1, 50); } } }
 
         /// <summary>Web 保存：全部字段更新并持久化（之后环境变量不再生效，以此文件为准）。</summary>
         public static bool Update(double queueWaitSeconds, double accountCooldownSeconds, double groupMultiCooldownSeconds,
-            double deadCacheTtlSeconds, double codeCacheTtlSeconds, double adminSessionDays)
+            double deadCacheTtlSeconds, double codeCacheTtlSeconds, double adminSessionDays, double checkConcurrency = 1)
         {
             if (queueWaitSeconds <= 0 || accountCooldownSeconds < 0 || groupMultiCooldownSeconds < 0 ||
-                deadCacheTtlSeconds <= 0 || codeCacheTtlSeconds <= 0 || adminSessionDays <= 0)
+                deadCacheTtlSeconds <= 0 || codeCacheTtlSeconds <= 0 || adminSessionDays <= 0 ||
+                checkConcurrency < 1)
                 return false;
 
             lock (Gate)
@@ -112,6 +120,7 @@ namespace PeakRoomStatus
                 _deadCacheTtlSeconds = deadCacheTtlSeconds;
                 _codeCacheTtlSeconds = codeCacheTtlSeconds;
                 _adminSessionDays = adminSessionDays;
+                _checkConcurrency = Math.Clamp(checkConcurrency, 1, 50);
                 try
                 {
                     var d = new Data
@@ -121,7 +130,8 @@ namespace PeakRoomStatus
                         GroupMultiCooldownSeconds = _groupMultiCooldownSeconds,
                         DeadCacheTtlSeconds = _deadCacheTtlSeconds,
                         CodeCacheTtlSeconds = _codeCacheTtlSeconds,
-                        AdminSessionDays = _adminSessionDays
+                        AdminSessionDays = _adminSessionDays,
+                        CheckConcurrency = _checkConcurrency
                     };
                     string path = SettingsFile;
                     string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
