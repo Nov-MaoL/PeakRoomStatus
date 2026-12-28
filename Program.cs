@@ -125,6 +125,8 @@ namespace PeakRoomStatus
         internal static string RegionForCode(string code)
             => Regions[Math.Clamp(char.ToUpperInvariant(code[0]) - 'A', 0, Regions.Length - 1)];
 
+        internal static string[] RegionList => Regions;
+
         /// <summary>Photon 房间存活检测（使用回调静态字段，调用方需串行）。</summary>
         internal static async Task<int> PhotonCheckAsync(string code, string region, string ticketHex, string steamId, bool createMode, int holdSeconds)
         {

@@ -237,6 +237,13 @@ namespace PeakRoomStatus
             catch { }
         }
 
+        /// <summary>该房间码是否已在失效负缓存中（命中后不再查询）。</summary>
+        public static bool IsDeadCodeCached(string code)
+        {
+            string c = (code ?? "").Trim().ToUpperInvariant();
+            return IsDeadCached(c);
+        }
+
         private static bool IsDeadCached(string code)
         {
             lock (DeadLock)
@@ -312,6 +319,82 @@ namespace PeakRoomStatus
                 PhotonPool.ResetAll();
             }
             finally { SessionLock.Release(); }
+        }
+
+        /// <summary>
+        /// 启动预热：对所有已登录的启用账号，按并发槽（预算内）连接全部 Photon 区域，
+        /// 让首次查询无需等待建连。由 RoomSettings.PrewarmRegions 控制（默认开启）。
+        /// </summary>
+        public static async Task WarmupAllAsync()
+        {
+            if (!RoomSettings.PrewarmRegions) return;
+            try
+            {
+                var snap = AccountStore.Snapshot();
+                var accounts = new List<SteamAccount>();
+                foreach (var a in snap.Accounts)
+                {
+                    if (!a.Enabled) continue;
+                    var cache = SteamAuthSession.LoadCache(a.SessionFile);
+                    if (cache == null || string.IsNullOrEmpty(cache.RefreshToken)) continue;
+                    accounts.Add(a);
+                }
+                if (accounts.Count == 0) return;
+
+                string[] regions = Program.RegionList;
+                int concurrency = RoomSettings.CheckConcurrency;
+                const int MaxTotalConns = 48;
+                int slotsPerAccount = Math.Max(1, Math.Min(concurrency, MaxTotalConns / (regions.Length * accounts.Count)));
+                Console.WriteLine($"[warmup] 开始预热：{accounts.Count} 个账号 × {slotsPerAccount} 并发槽 × {regions.Length} 个区域");
+
+                foreach (var acct in accounts)
+                {
+                    try
+                    {
+                        var session = await GetAccountSessionAsync(acct);
+                        await session.GetTicketHexAsync(3527290);
+                        for (int slot = 0; slot < slotsPerAccount; slot++)
+                        {
+                            foreach (var region in regions)
+                            {
+                                try
+                                {
+                                    await PhotonPool.WarmupAsync(acct.Id, slot, region,
+                                        () => session.GetTicketHexAsync(3527290), session.SteamId!.ToString());
+                                }
+                                catch (Exception ex) { Console.WriteLine($"[warmup] {acct.Name} {region}: {ex.Message}"); }
+                            }
+                        }
+                    }
+                    catch (Exception ex) { Console.WriteLine($"[warmup] 账号 {acct.Name} 失败: {ex.Message}"); }
+                }
+                // 等所有连接连上 Master（最多 15 秒），再报告完成
+                var swReady = Stopwatch.StartNew();
+                while (swReady.Elapsed < TimeSpan.FromSeconds(15))
+                {
+                    var (ready, total) = PhotonPool.ReadyCount();
+                    if (total > 0 && ready >= total) break;
+                    await Task.Delay(300);
+                }
+                var (r2, t2) = PhotonPool.ReadyCount();
+                Console.WriteLine($"[warmup] 完成（已连接 {r2}/{t2}，用时 {swReady.ElapsedMilliseconds}ms）");
+                var readyRegions = new List<string>();
+                var downRegions = new List<string>();
+                foreach (var acct in accounts)
+                {
+                    for (int slot = 0; slot < slotsPerAccount; slot++)
+                    {
+                        foreach (var region in regions)
+                        {
+                            if (PhotonPool.IsReady(acct.Id, slot, region)) readyRegions.Add(region);
+                            else downRegions.Add(region);
+                        }
+                    }
+                }
+                Console.WriteLine("[warmup] 已就绪区域: " + string.Join(",", readyRegions));
+                Console.WriteLine("[warmup] 未就绪区域: " + string.Join(",", downRegions));
+            }
+            catch (Exception ex) { Console.WriteLine("[warmup] 异常: " + ex.Message); }
         }
 
         /// <summary>平滑加权轮询（smooth WRR）：从给定账号组里选出一个首选账号。</summary>
@@ -415,6 +498,18 @@ namespace PeakRoomStatus
 
             string region = Program.RegionForCode(c);
 
+            // 命中失效码负缓存：直接返回，不排队/不占并发槽/不发起 Photon 查询
+            if (IsDeadCached(c))
+            {
+                return new RoomCheckResult
+                {
+                    Code = c,
+                    Region = region,
+                    ExitCode = 1,
+                    Detail = "房间不存在（已失效，跳过重复查询）"
+                };
+            }
+
             int slot = await AcquireQueueAsync(TimeSpan.FromSeconds(RoomSettings.QueueWaitSeconds), priority);
             if (slot < 0)
             {
@@ -430,17 +525,6 @@ namespace PeakRoomStatus
 
             try
             {
-                if (IsDeadCached(c))
-                {
-                    return new RoomCheckResult
-                    {
-                        Code = c,
-                        Region = region,
-                        ExitCode = 1,
-                        Detail = "房间不存在（已失效，跳过重复查询）"
-                    };
-                }
-
                 var swTotal = Stopwatch.StartNew();
                 var candidates = PickAccounts();
                 if (candidates.Count == 0)

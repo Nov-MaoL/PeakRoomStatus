@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -446,18 +446,29 @@ namespace PeakRoomStatus
         private async Task<(List<ActiveRoom> actives, int total, string? notice)> CheckCodesAsync(List<string> codes, bool priority = false)
         {
             var distinct = codes.Distinct().Take(MaxCodesPerQuery).ToList();
-            var actives = new List<ActiveRoom>();
-            foreach (var code in distinct)
+
+            // 死码一旦进过负缓存：不再查询，只查其余码
+            var toQuery = new List<string>();
+            foreach (var c in distinct)
+                if (!CheckService.IsDeadCodeCached(c)) toQuery.Add(c);
+
+            async Task<(string code, RoomCheckResult? r)> CheckOneAsync(string code)
             {
-                try
-                {
-                    var r = await CheckService.CheckAsync(code, priority);
-                    if (r.Overloaded) return (actives, distinct.Count, ReplySettings.Overload);
-                    if (r.Alive) actives.Add(new ActiveRoom { Code = code, Players = r.PlayerCount, Full = r.Full });
-                }
-                catch (Exception ex) { Console.WriteLine($"[onebot] 查码 {code} 失败: {ex.Message}"); }
+                try { return (code, await CheckService.CheckAsync(code, priority)); }
+                catch (Exception ex) { Console.WriteLine($"[onebot] 查码 {code} 失败: {ex.Message}"); return (code, null); }
             }
-            return (actives, distinct.Count, null);
+
+            // 所有待查码同时入队（实际并发度由「查房并发数」设置决定，默认 1 = 串行）
+            var results = await Task.WhenAll(toQuery.Select(CheckOneAsync));
+            var actives = new List<ActiveRoom>();
+            string? notice = null;
+            foreach (var (code, r) in results)
+            {
+                if (r == null) continue;
+                if (r.Overloaded) { notice ??= ReplySettings.Overload; continue; }
+                if (r.Alive) actives.Add(new ActiveRoom { Code = code, Players = r.PlayerCount, Full = r.Full });
+            }
+            return (actives, distinct.Count, notice);
         }
 
         private static string PlayersText(int players)

@@ -73,7 +73,7 @@
   }
   label.check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
   label.check input[type="checkbox"] { width: 16px; height: 16px; margin: 0; flex: none; accent-color: #6366f1; }
-  .status-row { display: flex; align-items: center; gap: 12px; }
+  .status-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   .pill { flex: none; font-size: .75rem; padding: 3px 12px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
   .pill.ok { color: #34d399; border-color: rgba(52,211,153,.4); background: rgba(52,211,153,.1); }
   .pill.warn { color: #fbbf24; border-color: rgba(251,191,36,.4); background: rgba(251,191,36,.1); }
@@ -95,6 +95,12 @@
   .acct-info { flex: 1 1 100%; font-size: .8rem; color: #c7d2e0; }
   .acct-weight, .acct-priority { width: 90px !important; margin: 0 !important; }
   #repliesSec input { font-size: .76rem !important; }
+  #toast { position: fixed; right: 18px; bottom: 18px; z-index: 9999; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+  .toast-item { pointer-events: auto; background: rgba(20,23,31,.96); border: 1px solid rgba(255,255,255,.12); border-left: 3px solid #6366f1; border-radius: 10px; padding: 10px 14px; font-size: .82rem; color: #e2e8f0; box-shadow: 0 10px 30px rgba(0,0,0,.4); max-width: 360px; }
+  .toast-item.err { border-left-color: #f87171; }
+  .toast-item.ok { border-left-color: #34d399; }
+  .foot { text-align: center; color: #6b7280; font-size: .75rem; margin-top: 8px; padding-bottom: 10px; }
+  .foot a { color: #93c5fd; text-decoration: none; }
   code { color: #93c5fd; background: rgba(59,130,246,.1); border-radius: 6px; padding: 1px 6px; font-size: .8rem; word-break: break-all; }
   @media (max-width: 520px) { .inline-form { flex-wrap: wrap; } }
 </style>
@@ -239,7 +245,8 @@
           <label>失效房间码负缓存 TTL（秒）<input name="deadCacheTtlSeconds" type="number" step="any" min="1" required></label>
           <label>聊天房间码缓存 TTL（秒）<input name="codeCacheTtlSeconds" type="number" step="any" min="1" required></label>
           <label>管理员登录会话（天）<input name="adminSessionDays" type="number" step="any" min="0.01" required></label>
-          <label>查房并发数（1~50，默认 1 = 串行）<input name="checkConcurrency" type="number" step="1" min="1" max="50" required></label>
+          <label>查房并发数（1~50，默认 3）<input name="checkConcurrency" type="number" step="1" min="1" max="50" required></label>
+          <label class="check" style="margin-bottom:10px"><input type="checkbox" id="prewarmToggle"> 启动时预热所有 Photon 区域</label>
         </div>
         <button type="submit" class="primary">保存时间限制</button>
       </form>
@@ -293,8 +300,19 @@
     </div>
   </div>
 </main>
+<footer class="foot">PeakRoomStatus · <a href="https://github.com/Nov-MaoL/PeakRoomStatus" target="_blank" rel="noopener">GitHub</a></footer>
+<div id="toast"></div>
 <script>
 const $ = id => document.getElementById(id);
+function notify(msg, kind) {
+  const box = document.getElementById('toast');
+  if (!box) return;
+  const el = document.createElement('div');
+  el.className = 'toast-item' + (kind ? ' ' + kind : '');
+  el.textContent = String(msg);
+  box.appendChild(el);
+  setTimeout(() => { el.style.transition = 'opacity .3s'; el.style.opacity = '0'; setTimeout(() => el.remove(), 320); }, 3200);
+}
 let timer = null;
 let onebotLoaded = false;
 let mcpLoaded = false;
@@ -459,23 +477,23 @@ async function refreshAdmin() {
 $('adminSetupForm').addEventListener('submit', async ev => {
   ev.preventDefault();
   const f = new FormData(ev.target);
-  if ((f.get('password') || '') !== (f.get('confirm') || '')) { alert('两次输入的密码不一致'); return; }
+  if ((f.get('password') || '') !== (f.get('confirm') || '')) { notify('两次输入的密码不一致'); return; }
   try {
     const r = await postEnc('/api/admin/setup', { password: f.get('password') });
-    if (r.error) { alert(r.error); return; }
+    if (r.error) { notify(r.error); return; }
     ev.target.reset();
     await refreshAdmin();
-  } catch (e) { alert('提交失败: ' + e.message); }
+  } catch (e) { notify('提交失败: ' + e.message); }
 });
 $('adminLoginForm').addEventListener('submit', async ev => {
   ev.preventDefault();
   const f = new FormData(ev.target);
   try {
     const r = await postEnc('/api/admin/login', { password: f.get('password') });
-    if (r.error) { alert(r.error); return; }
+    if (r.error) { notify(r.error); return; }
     ev.target.reset();
     await refreshAdmin();
-  } catch (e) { alert('提交失败: ' + e.message); }
+  } catch (e) { notify('提交失败: ' + e.message); }
 });
 $('logoutBtn').addEventListener('click', async () => {
   try { await post('/api/admin/logout', {}); } catch (e) { }
@@ -616,6 +634,7 @@ async function loadSettings() {
     if (j.error) { $('settingsStatus').textContent = j.error; return; }
     const f = $('settingsForm');
     for (const k of ['queueWaitSeconds', 'accountCooldownSeconds', 'groupMultiCooldownSeconds', 'deadCacheTtlSeconds', 'codeCacheTtlSeconds', 'adminSessionDays', 'checkConcurrency']) f[k].value = j[k];
+    prewarmToggle.checked = !!j.prewarmRegions;
     $('settingsStatus').textContent = '';
   } catch (e) { $('settingsStatus').textContent = '获取设置失败: ' + e; }
 }
@@ -626,7 +645,7 @@ $('settingsForm').addEventListener('submit', async ev => {
     const r = await postEnc('/api/settings', {
       queueWaitSeconds: f.get('queueWaitSeconds'), accountCooldownSeconds: f.get('accountCooldownSeconds'),
       groupMultiCooldownSeconds: f.get('groupMultiCooldownSeconds'), deadCacheTtlSeconds: f.get('deadCacheTtlSeconds'),
-      codeCacheTtlSeconds: f.get('codeCacheTtlSeconds'), adminSessionDays: f.get('adminSessionDays'), checkConcurrency: f.get('checkConcurrency')
+      codeCacheTtlSeconds: f.get('codeCacheTtlSeconds'), adminSessionDays: f.get('adminSessionDays'), checkConcurrency: f.get('checkConcurrency'), prewarmRegions: prewarmToggle.checked ? '1' : '0'
     });
     if (r.error) { $('settingsStatus').textContent = r.error; return; }
     $('settingsStatus').textContent = '已保存并立即生效';
@@ -676,7 +695,7 @@ $('policyForm').addEventListener('submit', async ev => {
 });
 $('policyRemoveBtn').addEventListener('click', async () => {
   const qq = String($('policyForm').qq.value || '').trim();
-  if (!qq) { alert('先在输入框填入要移除的 QQ 号'); return; }
+  if (!qq) { notify('先在输入框填入要移除的 QQ 号'); return; }
   await policyAction('remove', qq);
   $('policyForm').reset();
 });
@@ -795,7 +814,7 @@ $('loginForm').addEventListener('submit', async ev => {
     ev.target.reset();
     render(s);
     pollSoon();
-  } catch (e) { alert('提交失败: ' + e.message); }
+  } catch (e) { notify('提交失败: ' + e.message); }
 });
 $('onebotForm').addEventListener('submit', async ev => {
   ev.preventDefault();
@@ -826,7 +845,7 @@ $('codeForm').addEventListener('submit', async ev => {
     ev.target.reset();
     render(s);
     pollSoon();
-  } catch (e) { alert('提交失败: ' + e.message); }
+  } catch (e) { notify('提交失败: ' + e.message); }
 });
 $('checkForm').addEventListener('submit', async ev => {
   ev.preventDefault();

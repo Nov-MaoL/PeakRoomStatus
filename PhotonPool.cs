@@ -92,6 +92,52 @@ namespace PeakRoomStatus
             return new RoomProbeOutcome { ExitCode = 3, Detail = "查询失败", NeedReset = true };
         }
 
+        /// <summary>启动预热：为某个 (账号, 并发槽, 区域) 建立并保留 Master 连接（已存在则跳过）。</summary>
+        public static async Task WarmupAsync(string accountKey, int slot, string region, Func<Task<string>> ticketProvider, string steamId)
+        {
+            string key = accountKey + "|" + slot + "|" + region;
+            lock (PoolLock)
+            {
+                if (Conns.TryGetValue(key, out var existing) && !existing.IsDead) return;
+            }
+            await CreateLock.WaitAsync();
+            try
+            {
+                lock (PoolLock)
+                {
+                    if (Conns.TryGetValue(key, out var existing) && !existing.IsDead) return;
+                }
+                var ticket = await ticketProvider();
+                var conn = new PhotonRegionConnection(region, ticket, steamId);
+                lock (PoolLock) { Conns[key] = conn; }
+            }
+            finally { CreateLock.Release(); }
+        }
+
+        public static bool IsReady(string accountKey, int slot, string region)
+        {
+            string key = accountKey + "|" + slot + "|" + region;
+            lock (PoolLock)
+            {
+                return Conns.TryGetValue(key, out var c) && c.IsReady;
+            }
+        }
+
+        /// <summary>当前连接池里已连上 Master 的连接数 / 总数。</summary>
+        public static (int ready, int total) ReadyCount()
+        {
+            lock (PoolLock)
+            {
+                int ready = 0, total = 0;
+                foreach (var kv in Conns)
+                {
+                    total++;
+                    if (kv.Value.IsReady) ready++;
+                }
+                return (ready, total);
+            }
+        }
+
         public static void ResetAll()
         {
             List<PhotonRegionConnection> all;
@@ -186,6 +232,8 @@ namespace PeakRoomStatus
         }
 
         public bool IsDead => _disposed || _client.State == ClientState.Disconnected || _client.State == ClientState.PeerCreated;
+
+        public bool IsReady => !_disposed && _client.State == ClientState.ConnectedToMasterServer;
 
         public async Task<RoomProbeOutcome> JoinRoomAsync(string code, TimeSpan timeout)
         {

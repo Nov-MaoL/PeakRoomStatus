@@ -100,6 +100,9 @@ namespace PeakRoomStatus
             // OneBot 11 桥（反向？不，正向 WebSocket 客户端）：设置 ONEBOT_WS_URL 时启用
             OneBotBridge.StartIfConfigured();
 
+            // 启动预热：后台连接所有 Photon 区域（默认开启），首次查询不用等建连
+            _ = Task.Run(() => CheckService.WarmupAllAsync());
+
             while (true)
             {
                 HttpListenerContext ctx;
@@ -1015,6 +1018,7 @@ namespace PeakRoomStatus
                 codeCacheTtlSeconds = RoomSettings.CodeCacheTtlSeconds,
                 adminSessionDays = RoomSettings.AdminSessionDays,
                 checkConcurrency = RoomSettings.CheckConcurrency,
+                prewarmRegions = RoomSettings.PrewarmRegions ? 1 : 0,
             };
         }
 
@@ -1028,7 +1032,7 @@ namespace PeakRoomStatus
 
             var form = await ReadFormAsync(ctx);
             var values = new Dictionary<string, double>();
-            foreach (var key in new[] { "queueWaitSeconds", "accountCooldownSeconds", "groupMultiCooldownSeconds", "deadCacheTtlSeconds", "codeCacheTtlSeconds", "adminSessionDays", "checkConcurrency" })
+            foreach (var key in new[] { "queueWaitSeconds", "accountCooldownSeconds", "groupMultiCooldownSeconds", "deadCacheTtlSeconds", "codeCacheTtlSeconds", "adminSessionDays", "checkConcurrency", "prewarmRegions" })
             {
                 if (!TryField(form, key, out string raw, out string err))
                 {
@@ -1038,6 +1042,11 @@ namespace PeakRoomStatus
                 if (key == "checkConcurrency" && raw.Trim().Length == 0)
                 {
                     values[key] = RoomSettings.CheckConcurrency;   // 兼容旧客户端：没传则保持当前并发数
+                    continue;
+                }
+                if (key == "prewarmRegions" && raw.Trim().Length == 0)
+                {
+                    values[key] = RoomSettings.PrewarmRegions ? 1 : 0;
                     continue;
                 }
                 if (!double.TryParse(raw.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v))
@@ -1055,7 +1064,8 @@ namespace PeakRoomStatus
                 values["deadCacheTtlSeconds"],
                 values["codeCacheTtlSeconds"],
                 values["adminSessionDays"],
-                values["checkConcurrency"]);
+                values["checkConcurrency"],
+                values["prewarmRegions"]);
             if (!ok)
             {
                 await WriteJsonAsync(ctx, new { error = "数值不合法：等待超时/缓存 TTL/会话天数必须 > 0，冷却时间必须 ≥ 0，并发数 1~50" });

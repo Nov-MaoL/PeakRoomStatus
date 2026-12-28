@@ -202,7 +202,7 @@ curl -s http://127.0.0.1:18080/mcp -H 'X-API-Key: <key>' -H 'Content-Type: appli
 
 ## 查询排队与限流
 
-- **所有查询（Web / MCP / OneBot）进入同一个查询队列**（`CheckService.AcquireQueueAsync`）：默认并发数 1（串行 FIFO）；Web「时间限制」可调**查房并发数**（1~50，`ROOMCHECK_CONCURRENCY` / `settings.json` 的 `checkConcurrency`），每个并发槽一条独立 Photon 连接（`accountId|slot|region`），新建 Photon 连接串行化（Photon 客户端创建非线程安全）；**Web `/check` 优先级最高（插队到最前）**。本地实测：并发数 10 冷启动首轮 10 个码 ~4.8s（建连接），热了以后 10 个并发 ~0.3s 全部完成、无限流错误
+- **所有查询（Web / MCP / OneBot）进入同一个查询队列**（`CheckService.AcquireQueueAsync`）：默认并发数 3（FIFO，Web 可调 1~50）；Web「时间限制」可调**查房并发数**（1~50，默认 3；`ROOMCHECK_CONCURRENCY` / `settings.json` 的 `checkConcurrency`），每个并发槽一条独立 Photon 连接（`accountId|slot|region`），新建 Photon 连接串行化（Photon 客户端创建非线程安全）；**Web `/check` 优先级最高（插队到最前）**。本地实测：并发数 10 冷启动首轮 10 个码 ~4.8s（建连接），热了以后 10 个并发 ~0.3s 全部完成、无限流错误
 - 排队等待超过 **30 秒**（Web 可配置）→ 直接返回 `当前服务拥堵,请稍后重试`（`RoomCheckResult.Overloaded=true`，exitCode 3；OneBot 就回复这句）
 - **同账号冷却 30 秒**（Web 可配置，0 = 不限）：OneBot 按触发者 QQ（`user_id`）计，群聊/私聊共用同一账号计时；冷却中回复模板里的账号冷却文案。Web/MCP 没有账号概念，只受串行队列约束
 - **同一群聊的多码查询冷却默认 0（不限）**，可在 Web 配置（例如设 600 = 每 10 分钟一次；Web 可配，0 = 不限）：群 @ 不带码扫缓存、或一条 @ 里带多个码，都算多码查询；群里的单码直接查询不受限
