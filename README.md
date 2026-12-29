@@ -1,23 +1,23 @@
-﻿# PeakRoomStatus
+# PeakRoomStatus
 
 PEAK 房间码存活检测工具。
 
-通过 SteamKit2 协议登录获取 Steam Auth Session Ticket，再使用 PEAK 的 Photon AppId 试加入 8 位房间码，判断房间是否存活并显示人数。
+通过 SteamKit2 协议登录获取 Steam Auth Session Ticket，再使用 PEAK 的 Photon AppId 试加入 8 位房间码，判断房间是否存活，并读取人数、人数上限、难度层级、自定义难度、当前地图、场景、轮替群系、房主与玩家列表。
 
-提供 Web 管理面板、Windows 桌面版、Docker 镜像（amd64 / arm64）、MCP 服务与 OneBot 11 桥接。
+提供 Web 管理面板、Windows 桌面版、Docker 镜像（amd64 / arm64）、MCP 服务与 OneBot 11 桥接（正向 / 反向 WebSocket）。
 
 ## 功能
 
-- **房间码查询**：显示存活状态与人数；失效房间码负缓存，避免重复查询
+- **房间码查询**：显示存活状态、人数/人数上限（满房统一显示「满人」）、难度层级（-1 菜鸟萌新 / 0 顶峰 / 1~8 天阶N）、自定义难度、当前地图（按轮替群系）、场景、轮替群系与变体、房主（昵称/SteamID）与玩家列表；失效房间码负缓存持久化（`dead_codes.json`），命中死码时先回原「不存在」语句并在后台静默复检，复活后补发在线语句并清缓存
 - **多 Steam 账号**：支持添加多个账号，负载模式可选
   - 主备模式：主账号优先，异常自动切换备账号
   - 负载均衡模式：按权重分配查询
   - 优先级模式：数字越小优先级越高，同优先级按权重负载均衡
 - **查询队列与限流**：查询队列（查房并发数可配，默认 3）；Web 查询优先；账号冷却、群聊多码冷却、免排队 QQ 名单（插队、无冷却、不受群限制）；时间限制均可在面板配置
-- **安全**：首次启动设置管理员密码；面板提交字段使用 RSA-OAEP(SHA-256) 前端加密；API 密钥用于 MCP 与脚本调用
-- **OneBot 11**：群聊被 @ 时查询房间码；回复语句模板可在面板配置
-- **MCP 服务**：`POST /mcp`，JSON-RPC 2.0，工具 `check_room_code`（默认开启，需 API 密钥）
-- **Web 面板**：账号、OneBot、MCP、时间限制、免排队名单、回复模板等均可在页面管理
+- **安全**：首次启动设置管理员密码；面板提交字段使用 RSA-OAEP(SHA-256) 前端加密，密钥对持久化（`webcrypto_key.pem`，可手动重置）；API 密钥用于 MCP 与脚本调用（`apikey.txt`，可手动重置）；管理员登录按 IP 限流（1 分钟 5 次失败）
+- **OneBot 11**：正向 / 反向 WebSocket 可同时开启（跨连接消息去重）；群聊 @ 与私聊查码；24h 房间码缓存持久化（`code_cache.json`，重启不丢）；反向 Token 仅首次启动生成、重启保持不变、可手动重置；回复语句模板与占位符可在面板配置
+- **MCP 服务**：`POST /mcp`，JSON-RPC 2.0，工具 `check_room_code`（需开启并使用 API 密钥）；返回人数、人数上限、难度、地图、场景、房主、玩家列表等
+- **Web 面板**：账号、OneBot、MCP、时间限制、免排队名单、翻译表、回复模板等均可在页面管理
 
 ## 使用
 
@@ -49,7 +49,7 @@ docker run -d --name rc-web --restart unless-stopped --network host \
 3. 在「Steam 登录」中使用账号密码或二维码登录 Steam
 4. 在「查房间码」中查询 8 位房间码
 
-数据目录 `/data` 包含 `steam.session.json`、`accounts.json`、`admin.json`、`apikey.txt`、`settings.json` 等文件，建议持久化挂载。
+数据目录 `/data` 包含 `steam.session.json`、`accounts.json`、`admin.json`、`apikey.txt`、`settings.json`、`replies.json`、`onebot.config.json`、`dead_codes.json`、`code_cache.json`、`webcrypto_key.pem`、`bypass_qq.json`、`translations.json`（如有）等文件，建议持久化挂载。
 
 ## 环境变量
 
@@ -59,8 +59,10 @@ docker run -d --name rc-web --restart unless-stopped --network host \
 | `STEAM_SESSION_FILE` | Steam 会话缓存路径，默认 `steam.session.json` |
 | `STEAM_PROXY` | Steam 连接使用的 HTTP 代理（可选） |
 | `STEAM_SPOOF_DEVICE` | 随机设备指纹（默认开启，`0` 关闭） |
-| `ROOMCHECK_MAX_PLAYERS` | 满房时显示的人数（默认 4） |
-| `ONEBOT_WS_URL` / `ONEBOT_ACCESS_TOKEN` | OneBot 11 WebSocket 配置（也可在面板配置） |
+| `ROOMCHECK_MAX_PLAYERS` | 满房（GameFull 不回传人数）时的内部兜底值，默认 4（占位符统一显示「满人」） |
+| `ROOMCHECK_RPC_WAIT_MS` | 等待房间 RPC 参数的最长时间（默认 2000 ms，参数到手立即退出） |
+| `ONEBOT_WS_URL` / `ONEBOT_ACCESS_TOKEN` | OneBot 11 正向 WebSocket 配置（也可在面板配置） |
+| `ONEBOT_REVERSE_ENABLED` / `ONEBOT_REVERSE_PORT` | OneBot 11 反向 WebSocket 开关与端口（默认 18081；也可在面板配置） |
 
 完整环境变量与开发说明见 [README.dev.md](README.dev.md)。
 
@@ -90,6 +92,14 @@ curl -s http://127.0.0.1:18080/mcp \
 ```
 
 `arguments.code` 可传明文房间码，也可传 `enc:<base64>` 密文（RSA-OAEP-SHA256，公钥见 `GET /api/crypto` 或管理员面板「加密公钥」）。
+
+## OneBot 11 接入
+
+- **正向 WebSocket**：在面板填写 OneBot 的 WebSocket 地址（如 `ws://127.0.0.1:3001/ws`）与 Access Token
+- **反向 WebSocket**：勾选「启用反向 WebSocket」并设置端口（默认 18081），OneBot 端连接 `ws://<主机>:<端口>/`，请求头加 `Authorization: Bearer <反向 Token>`（或 URL 加 `?access_token=<token>`）
+- 正向与反向可同时开启；反向 Token 仅首次启动自动生成并保存，重启保持不变，可在面板手动重置
+- 支持群聊 @ 与私聊查码；24h 房间码缓存持久化到 `code_cache.json`
+- 常用回复模板占位符：`{code}` `{PlayerNumber}`（当前/上限，如 `4/20`；未知为「未知」；满房为「满人」） `{players}` `{playersText}` `{maxPlayers}` `{maxPlayersText}` `{full}` `{difficulty}` `{ascent}` `{customRun}` `{runSettings}` `{map}` `{mapRaw}` `{scene}` `{sceneRaw}` `{biomes}` `{variants}` `{host}` `{hostName}` `{hostId}` `{playerNames}` `{senderName}` `{querierName}` `{reply}` `{at}` 等，完整说明见 Web 面板
 
 ## 自动构建
 

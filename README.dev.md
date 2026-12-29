@@ -1,4 +1,4 @@
-﻿# PeakRoomStatus · 开发/运维笔记（原 README）
+# PeakRoomStatus · 开发/运维笔记（原 README）
 
 > 这是原先的内部详细笔记，留给开发/运维自查用；对外介绍见 `README.md`。
 
@@ -104,6 +104,13 @@ docker exec rc-web dotnet PeakRoomStatus.dll --create P9TEST99 20
 | `ROOMCHECK_BYPASS_FILE` | 免排队 QQ 名单文件，默认 `bypass_qq.json` |
 | `ROOMCHECK_APIKEY_FILE` | API 密钥文件，默认 `apikey.txt`（MCP/脚本访问用） |
 | `ROOMCHECK_ACCOUNTS_FILE` | 多账号/负载模式配置文件，默认 `accounts.json` |
+| `ROOMCHECK_CONCURRENCY` | 查房并发槽数量，默认 3（Web 可改） |
+| `ROOMCHECK_PREWARM` | 启动时预热的 Region 数量，默认 1（`0` 关闭） |
+| `ROOMCHECK_RPC_WAIT_MS` | 等房间 RPC 参数的最长时间（ms），默认 2000，上限 5000；参数到手立即退房 |
+| `ROOMCHECK_CODE_CACHE_FILE` | OneBot 房间码缓存文件，默认同目录 `code_cache.json` |
+| `ROOMCHECK_WEBCRYPTO_KEY_FILE` | RSA 私钥文件，默认同目录 `webcrypto_key.pem` |
+| `ONEBOT_REVERSE_ENABLED` / `ONEBOT_REVERSE_PORT` | 反向 WebSocket 开关/端口默认值（也可面板配置，默认端口 18081） |
+| `ONEBOT_REVERSE_TOKEN` | 反向 Token 初始值（配置里已有 Token 时以配置为准；首次无值才自动生成） |
 
 ## 管理员访问控制与前端加密（`AdminAuth.cs` / `WebCrypto.cs` / `WebPage.cs`）
 
@@ -114,7 +121,7 @@ docker exec rc-web dotnet PeakRoomStatus.dll --create P9TEST99 20
 - **首次启动**：页面提示「首次启动 · 设置管理员密码」（至少 6 位，PBKDF2-HMAC-SHA256 存 `admin.json`，位于会话缓存同目录 `/data/admin.json`，0600，可用 `ROOMCHECK_ADMIN_FILE` 覆盖）
 - **管理员登录**：`POST /api/admin/login`，成功后下发 `HttpOnly` Cookie `rc_admin`（内存会话，7 天）；`/api/admin/logout` 退出
 - **所有敏感接口需要管理员登录**（未登录返回 `{"error":"需要管理员登录","needAdmin":true}`）：`/api/status`、`/api/login`、`/api/qr`、`/api/code`、`/api/onebot`、`/check`；公共端点只有 `GET /`、`GET /api/crypto`、`/api/admin/*`、`/mcp`
-- **前端加密**：服务端启动时生成 RSA-2048 密钥对，`GET /api/crypto` 下发 `{ n, e, pem }`；页面用**纯 JS 实现的 RSA-OAEP(SHA-256)**（BigInt + SHA-256，不依赖 WebCrypto/安全上下文）加密**所有提交字段**（含房间码 `/check` 的 code、免排队 `op`/`qq`、MCP 开关 `enabled`、OneBot `clear_token` 等），提交字段值带 `enc:` 前缀（base64 密文），服务端 `WebCrypto.TryDecrypt` 解密；只有 GET 响应/页面本身是明文。不带 `enc:` 的字段仍按明文兼容（脚本/curl）
+- **前端加密**：首次启动时生成 RSA-2048 密钥对并持久化到会话缓存同目录 `webcrypto_key.pem`（0600，`ROOMCHECK_WEBCRYPTO_KEY_FILE` 可覆盖；重启沿用旧密钥，只有手动重置才重新生成），`GET /api/crypto` 下发 `{ n, e, pem }`；页面用**纯 JS 实现的 RSA-OAEP(SHA-256)**（BigInt + SHA-256，不依赖 WebCrypto/安全上下文）加密**所有提交字段**（含房间码 `/check` 的 code、免排队 `op`/`qq`、MCP 开关 `enabled`、OneBot `clear_token` 等），提交字段值带 `enc:` 前缀（base64 密文），服务端 `WebCrypto.TryDecrypt` 解密；只有 GET 响应/页面本身是明文。不带 `enc:` 的字段仍按明文兼容（脚本/curl）
 - **脚本手动加密**：管理员登录后页面「加密公钥（脚本用）」卡片显示 PEM 公钥，可**复制** / **重置密钥**（`POST /api/crypto/reset`，旧密文立即失效、其他已打开页面需刷新）。脚本加密示例（Python）：
   ```python
   from cryptography.hazmat.primitives import hashes, serialization
@@ -126,7 +133,7 @@ docker exec rc-web dotnet PeakRoomStatus.dll --create P9TEST99 20
   ```
   Node：`crypto.publicEncrypt({ key: crypto.createPublicKey(pem), padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, buf)`，输出 `'enc:' + base64` 即可
 - **重置管理员密码**：停掉容器删除 `/data/admin.json` 后重启，会重新进入首次设置流程；管理员会话在内存里，重启容器后需要重新登录
-- **防爆破/防刷**：管理员登录失败 1 分钟内最多 5 次（超了返回 `登录尝试过于频繁，请稍后再试`）；表单请求体上限 256KB、`/mcp` 请求体上限 256KB（超出 413/报错）；管理员密码长度限 6~100
+- **防爆破/防刷**：管理员登录失败按 IP 限流（同一 IP 1 分钟内最多 5 次失败，超了返回 `登录尝试过于频繁，请稍后再试`；IP 依次取 `X-Real-IP`、`X-Forwarded-For` 第一个、`RemoteEndPoint`）；失败会写日志 `[admin] … 管理员登录失败 ip=…`；表单请求体上限 256KB、`/mcp` 请求体上限 256KB（超出 413/报错）；管理员密码长度限 6~100
 - 注意：无 TLS 时的 RSA 前端加密只能防止抓包/日志看到明文输入，不能防止中间人替换公钥；MCP `/mcp` 与 OneBot 侧消息处理不走管理员登录
 
 ## 认证链路（要点）
@@ -189,14 +196,17 @@ curl -s http://127.0.0.1:18080/mcp -H 'X-API-Key: <key>' -H 'Content-Type: appli
 
 > `/mcp` 开启后不再要求管理员 Cookie（给其他 AI 直接调用），是否开启由管理员在页面控制；`/check` 仍要求管理员登录。`/api/mcp` 本身需要管理员登录。
 
-## OneBot 11（群聊 @ 触发）
+## OneBot 11（群聊 @ / 私聊触发）
 
 （以下为原文档余下部分，保留；详见 Web 页面及代码）
 
-- OneBot 11 正向 WebSocket 客户端；在管理员页面「OneBot 11 配置」填 `ws://host:port/ws` 与 Access Token（token 加密保存、回显脱敏）
+- **正向 WebSocket 客户端**：在管理员页面「OneBot 11 配置」填 `ws://host:port/ws` 与 Access Token（正向 token 加密保存、回显脱敏）
+- **反向 WebSocket 服务端**：勾选启用后监听 `reversePort`（默认 18081，可面板修改），OneBot 连接 `ws://<主机>:<端口>/`，鉴权 `Authorization: Bearer <reverseToken>` 或 `?access_token=<reverseToken>`；鉴权失败 401；`onebot.config.json` 保存 `url`、`token`、`reverseEnabled`、`reversePort`、`reverseToken`
+- **反向 Token**：仅首次（配置里还没有时）自动生成并保存；重启/重连保持不变；面板「重置反向 Token」或 `POST /api/onebot/reset_token` 生成新值并立即重建反向监听
+- 正向与反向可同时开启；事件去重 `SeenMessages` 为静态共享，同一条消息经两条连接重复推送只处理一次
 - 群聊被 @ 时：消息里直接带 8 位房间码 → 只查这些码；不带码 → 扫描本群 24h 内缓存过的房间码；私聊只查该用户 24h 内发过的码
-- 房间码缓存只存码不存聊天内容，每个码独立 24h 过期
-- 回复模板可在页面「OneBot 回复语句」自定义（占位符 `{code}` `{players}` `{playersText}` `{count}` `{cooldown}` `{retry}`），列表回复为标题一行 + 每个房间一行
+- **房间码缓存持久化**：`OneBotCodeCache` 存到会话缓存同目录 `code_cache.json`（0600，`ROOMCHECK_CODE_CACHE_FILE` 可覆盖），保存群/私聊 key → 码、过期时间、发送者 ID/昵称、消息 ID；只存码不存聊天文本，每个码独立 TTL（`RoomSettings.CodeCacheTtlSeconds`，默认 24h）；启动/访问时加载并清理过期
+- 回复模板可在页面「OneBot 回复语句」自定义，占位符见 Web 页面说明（`{code}` `{PlayerNumber}` `{players}` `{playersText}` `{maxPlayers}` `{maxPlayersText}` `{full}` `{difficulty}` `{ascent}` `{customRun}` `{runSettings}` `{map}` `{mapRaw}` `{scene}` `{sceneRaw}` `{biomes}` `{variants}` `{host}` `{hostName}` `{hostId}` `{playerNames}` `{senderName}` `{querierName}` `{sender}` `{querier}` `{reply}` `{at}` `{count}` `{cooldown}` `{retry}` 等，参数取不到为空，`{PlayerNumber}` 条件不满足为「未知」、满房为「满人」）；默认模板中带 `{reply}{at}` 前缀，可自由编辑/删改；模板 `{reply}`/`{at}`/`{at:QQ}`/`{reply:ID}` 由 `BuildMessageSegments` 解析成消息段（私聊忽略 @ 段）；`{at:querier}`/`{reply:querier}`/`{at:sender}`/`{reply:sender}` 分别对应查询者/发码人
 - 群聊多码查询冷却默认 0（不限，可在页面「时间限制」设置）；免排队账号名单见下节
 - 同一 QQ 冷却、群聊多码冷却、队列等待超时均可在页面「时间限制」配置
 
@@ -218,6 +228,9 @@ curl -s http://127.0.0.1:18080/mcp -H 'X-API-Key: <key>' -H 'Content-Type: appli
 - 下次查询（Web / MCP / OneBot 统一走 `CheckService`）直接返回 `房间不存在（已失效，跳过重复查询）`，不再发起 Photon 查询（实测 ~20ms vs ~4s）
 - 代码再次存活（exit 0）或 `--create` 建房成功时会自动从负缓存移除
 - 负缓存文件每次查询按 mtime 重读，多个进程（如 `docker exec` 的 CLI --create）共享一致
+- **OneBot 死码复检**：单码查询命中死码缓存 → 立即按 `SingleDead` 模板回复原文，同时后台 `CheckService.CheckAsync(code, ignoreDeadCache: true)` 静默复检；复活则自动清死码缓存并另发 `SingleAlive` 在线语句；多码查询同样在回复后后台复检其中所有死码，复活逐个补发在线语句；并发复检用 `RecheckingCodes` 去重
+- **首次 exit=1 复检**：`CheckService.CheckAsync` 对首次「房间不存在/已关闭」（exit 1）等 200ms 自动复检一次，两次都失败才记死码/返回不存在，避免主机刚建房/重建时的瞬时误判
+- **查询日志**：每次查询打印 `[check] HH:mm:ss code= region= acct= exit= overload= players= max= total= detail=…`；连接失败/异常/复检也有对应日志
 
 ## 风控 / 限流备忘
 
