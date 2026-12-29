@@ -223,7 +223,10 @@ namespace PeakRoomStatus
                     ["scene"] = res.HasScene ? res.SceneName : null,
                     ["rotationIndex"] = res.HasRotation ? res.RotationIndex : (object?)null,
                     ["biomes"] = res.HasRotation ? res.Biomes : null,
-                    ["variants"] = res.HasRotation ? res.BiomeVariants : null
+                    ["variants"] = res.HasRotation ? res.BiomeVariants : null,
+                    ["host"] = string.IsNullOrEmpty(res.HostName) ? null : res.HostName,
+                    ["hostSteamId"] = string.IsNullOrEmpty(res.HostSteamId) ? null : res.HostSteamId,
+                    ["playerNames"] = res.PlayerNames
                 },
                 ["isError"] = res.ExitCode >= 2
             });

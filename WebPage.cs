@@ -212,7 +212,7 @@ namespace PeakRoomStatus
           <label class="check" style="margin-bottom:10px"><input type="checkbox" id="reverseEnabled" value="1"> 启用反向 WebSocket（OneBot 主动连接本服务）</label>
           <label>反向 WebSocket 端口<input name="reversePort" type="number" min="1" max="65535" value="18081"></label>
         </div>
-        <label>反向 WS Token（每次启动自动生成；也可点下方重置）<input id="reverseToken" readonly spellcheck="false" style="font-family:ui-monospace,Consolas,monospace" autocomplete="off"></label>
+        <label>反向 WS Token（首次启动自动生成，重启保持不变；可手动重置）<input id="reverseToken" readonly spellcheck="false" style="font-family:ui-monospace,Consolas,monospace" autocomplete="off"></label>
         <div class="inline-form" style="margin-top:8px">
           <button type="button" id="copyReverseTokenBtn" class="ghost">复制反向 Token</button>
           <button type="button" id="resetReverseTokenBtn" class="ghost">重置反向 Token</button>
@@ -220,7 +220,7 @@ namespace PeakRoomStatus
         <button type="submit" id="onebotBtn" class="primary" style="margin-top:10px">保存并重连</button>
       </form>
       <p id="onebotStatus" class="muted"></p>
-      <p class="muted">正向：本程序连到你 OneBot 的 ws 地址；反向：OneBot 连到本程序 <code>ws://&lt;主机&gt;:&lt;反向端口&gt;/</code>，请求头加 <code>Authorization: Bearer &lt;反向Token&gt;</code>（或 URL 带 <code>?access_token=&lt;反向Token&gt;</code>）。反向 Token 每次启动自动重新生成，重启后需到 OneBot 端更新，或用「重置反向 Token」。正向地址留空且不启用反向 = 停用 OneBot 桥。</p>
+      <p class="muted">正向：本程序连到你 OneBot 的 ws 地址；反向：OneBot 连到本程序 <code>ws://&lt;主机&gt;:&lt;反向端口&gt;/</code>，请求头加 <code>Authorization: Bearer &lt;反向Token&gt;</code>（或 URL 带 <code>?access_token=&lt;反向Token&gt;</code>）。反向 Token 仅首次启动自动生成，之后重启保持不变；需要更换可点「重置反向 Token」（旧 Token 立即失效，OneBot 端需同步更新）。正向和反向可同时开启（同一条消息经两条连接重复推送时会自动去重，不会重复回复）。正向地址留空且不启用反向 = 停用 OneBot 桥。</p>
     </section>
 
     <div class="grid-cards">
@@ -265,9 +265,9 @@ namespace PeakRoomStatus
 
     <section id="repliesSec" class="card">
       <h2>OneBot 回复语句</h2>
-      <p class="muted">基础占位符：<code>{code}</code> 房间码；<code>{PlayerNumber}</code> 当前人数/人数上限（如 4/20，条件不满足显示 未知）；<code>{players}</code> 人数数字（未知为空）；<code>{playersText}</code> 人数（如 2人）；<code>{maxPlayers}</code> 人数上限（数字）；<code>{maxPlayersText}</code> 人数上限（如 20人）；<code>{count}</code> 活跃房间数；<code>{cooldown}</code> 冷却时长；<code>{retry}</code> 剩余秒数。<br>
+      <p class="muted">基础占位符：<code>{code}</code> 房间码；<code>{PlayerNumber}</code> 当前人数/人数上限（如 4/20，条件不满足显示 未知）；<code>{players}</code> 人数数字（未知为空）；<code>{playersText}</code> 人数（如 2人）；<code>{maxPlayers}</code> 人数上限（数字）；<code>{maxPlayersText}</code> 人数上限（如 20人）；满房时以上人数相关占位符统一显示 <code>满人</code>；<code>{full}</code> 满房为 是；<code>{count}</code> 活跃房间数；<code>{cooldown}</code> 冷却时长；<code>{retry}</code> 剩余秒数。<br>
      房间信息：<code>{ascent}</code> 难度层级（数字）；<code>{difficulty}</code> 如 Ascent 3；<code>{customRun}</code> 是否自定义难度（是/否）；<code>{runSettings}</code> 标准 / 自定义；<code>{map}</code> 当前地图段（Beach/Tropics/Alpine/Caldera/TheKiln/Peak/Void）；<code>{scene}</code> 当前场景/关卡（如 Airport、Level_12）；<code>{rotationIndex}</code> 轮替编号；<code>{biomes}</code> 该地图的群系组合（如 海岸/森蕈/雪山/火山）；<code>{variants}</code> 变体名；<code>{mapRaw}</code> / <code>{sceneRaw}</code> / <code>{biomesRaw}</code> / <code>{variantsRaw}</code> 英文原值。<br>
-     发送者/查询者：<code>{sender}</code> <code>{senderId}</code> <code>{senderName}</code> 房间码发送者；<code>{querier}</code> <code>{querierId}</code> <code>{querierName}</code> 查询者。<br>
+     发送者/查询者：<code>{sender}</code> <code>{senderId}</code> <code>{senderName}</code> 房间码发送者；<code>{querier}</code> <code>{querierId}</code> <code>{querierName}</code> 查询者；房主：<code>{host}</code>/<code>{hostName}</code> 房主昵称、<code>{hostId}</code> 房主 SteamID；所有玩家：<code>{playerNames}</code>（用「、」连接，已排除本程序登录的 Steam 账号）。<br>
      换行：直接回车或写 <code>\n</code>，也可用 <code>{newline}</code> / <code>{nl}</code>。消息段：<code>{reply}</code> 引用触发消息、<code>{at}</code> @触发者、<code>{at:QQ号}</code> @指定人；搭配人的标记：<code>{at:querier}</code>/<code>{reply:querier}</code> 指向查询者（等同 {at}/{reply}），<code>{at:sender}</code>/<code>{reply:sender}</code> 指向该房间码的发送者（列表里每个房间各自生效）。模板里一旦出现这些标记，就不再自动加引用和@，可按需摆放（默认模板已内置 <code>{reply}{at}</code> 前缀，可直接编辑/移动/删除；私聊自动忽略 @ 段）。<br>
      列表回复 = 标题 + 换行 + 每个房间一行。</p>
       <form id="repliesForm">
@@ -301,7 +301,7 @@ namespace PeakRoomStatus
 
     <section id="apiKeySec" class="card">
       <h2>API 密钥（MCP / 脚本）</h2>
-      <p class="muted">调用 <code>/mcp</code> 及受保护接口时必须携带本站密钥：请求头 <code>X-API-Key: 密钥</code> 或 <code>Authorization: Bearer 密钥</code>；没有或不正确会直接拒绝（不进入查码队列）。重置后旧密钥立即失效。</p>
+      <p class="muted">调用 <code>/mcp</code> 及受保护接口时必须携带本站密钥：请求头 <code>X-API-Key: 密钥</code> 或 <code>Authorization: Bearer 密钥</code>；没有或不正确会直接拒绝（不进入查码队列）。密钥首次启动自动生成并持久化（<code>apikey.txt</code>），重启保持不变；重置后旧密钥立即失效。</p>
       <input id="apiKeyBox" readonly spellcheck="false" style="font-family:ui-monospace,Consolas,monospace">
       <div class="inline-form" style="margin-top:10px">
         <button type="button" id="copyApiKeyBtn" class="ghost">复制密钥</button>
@@ -312,7 +312,7 @@ namespace PeakRoomStatus
 
     <section id="cryptoKeySec" class="card">
       <h2>加密公钥（脚本用）</h2>
-      <p class="muted">脚本调用 Web 接口时，可手动用公钥加密字段：字段值 = <code>enc:</code> + base64(RSA-OAEP-SHA256(原文))；私钥只保存在服务端内存。重置后旧密文全部失效，其他已打开的页面需要刷新。</p>
+      <p class="muted">脚本调用 Web 接口时，可手动用公钥加密字段：字段值 = <code>enc:</code> + base64(RSA-OAEP-SHA256(原文))；密钥对首次启动自动生成并持久化到数据目录 <code>webcrypto_key.pem</code>，重启保持不变，只有点「重置密钥」才重新生成（重置后旧密文全部失效，其他已打开的页面需要刷新）。</p>
       <textarea id="pubKeyPem" rows="6" readonly spellcheck="false" style="font-size:.72rem;font-family:ui-monospace,Consolas,monospace"></textarea>
       <div class="inline-form" style="margin-top:10px">
         <button type="button" id="copyPubKeyBtn" class="ghost">复制公钥</button>

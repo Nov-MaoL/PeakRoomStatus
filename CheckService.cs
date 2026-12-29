@@ -39,13 +39,26 @@ namespace PeakRoomStatus
         public int RotationIndex = -1;
         public string[] Biomes = Array.Empty<string>();
         public string[] BiomeVariants = Array.Empty<string>();
+        public string HostName = "";
+        public string HostSteamId = "";
+        public string[] PlayerNames = Array.Empty<string>();
 
         public bool Alive => ExitCode == 0;
 
         public string AscentText => PeakGameData.AscentText(HasAscent, Ascent);
         public string DifficultyText => PeakGameData.DifficultyText(HasAscent, Ascent);
         public string RunSettingsText => PeakGameData.RunSettingsText(HasRunSettings, RunSettingsCustom);
-        public string MapName => HasMap ? PeakGameData.SegmentName(MapSegment) : "";
+        // 当前层实际群系：优先用轮替表里该层群系（如 Level_155 第 2 层 = Roots），否则退回 Segment 通用名
+        public string MapName
+        {
+            get
+            {
+                if (!HasMap) return "";
+                if (HasRotation && MapSegment >= 0 && MapSegment < Biomes.Length && !string.IsNullOrEmpty(Biomes[MapSegment]))
+                    return Biomes[MapSegment];
+                return PeakGameData.SegmentName(MapSegment);
+            }
+        }
 
         public string ToText()
         {
@@ -510,38 +523,51 @@ namespace PeakRoomStatus
             return failover;
         }
 
+        /// <summary>查询日志：每次查询结果打印一行，便于排查（docker logs / app.log 可见）。</summary>
+        private static RoomCheckResult LogCheck(RoomCheckResult r)
+        {
+            try
+            {
+                string detail = (r.Detail ?? "").Replace("\r", " ").Replace("\n", " ");
+                if (detail.Length > 200) detail = detail.Substring(0, 200);
+                Console.WriteLine($"[check] {DateTime.Now:HH:mm:ss} code={r.Code} region={r.Region} acct={r.AccountName} exit={r.ExitCode} overload={r.Overloaded} players={r.PlayerCount} max={r.MaxPlayers} total={r.TotalMs}ms detail={detail}");
+            }
+            catch { }
+            return r;
+        }
+
         /// <summary>查一个 8 位房间码。所有查询进入 FIFO 串行队列；排队超过阈值（默认 30s）返回 Overloaded。</summary>
-        public static async Task<RoomCheckResult> CheckAsync(string code, bool priority = false)
+        public static async Task<RoomCheckResult> CheckAsync(string code, bool priority = false, bool ignoreDeadCache = false)
         {
             string c = (code ?? "").Trim().ToUpperInvariant();
             if (c.Length != 8)
-                return new RoomCheckResult { Code = c, ExitCode = 2, Detail = "房间码应为 8 位" };
+                return LogCheck(new RoomCheckResult { Code = c, ExitCode = 2, Detail = "房间码应为 8 位" });
 
             string region = Program.RegionForCode(c);
 
-            // 命中失效码负缓存：直接返回，不排队/不占并发槽/不发起 Photon 查询
-            if (IsDeadCached(c))
+            // 命中失效码负缓存：直接返回，不排队/不占并发槽/不发起 Photon 查询（ignoreDeadCache=true 用于后台复检复活）
+            if (!ignoreDeadCache && IsDeadCached(c))
             {
-                return new RoomCheckResult
+                return LogCheck(new RoomCheckResult
                 {
                     Code = c,
                     Region = region,
                     ExitCode = 1,
                     Detail = "房间不存在（已失效，跳过重复查询）"
-                };
+                });
             }
 
             int slot = await AcquireQueueAsync(TimeSpan.FromSeconds(RoomSettings.QueueWaitSeconds), priority);
             if (slot < 0)
             {
-                return new RoomCheckResult
+                return LogCheck(new RoomCheckResult
                 {
                     Code = c,
                     Region = region,
                     ExitCode = 3,
                     Overloaded = true,
                     Detail = "当前服务拥堵,请稍后重试"
-                };
+                });
             }
 
             try
@@ -550,14 +576,14 @@ namespace PeakRoomStatus
                 var candidates = PickAccounts();
                 if (candidates.Count == 0)
                 {
-                    return new RoomCheckResult
+                    return LogCheck(new RoomCheckResult
                     {
                         Code = c,
                         Region = region,
                         ExitCode = 4,
                         Detail = "没有可用的 Steam 账号（请在管理页面添加账号并登录）",
                         TotalMs = swTotal.ElapsedMilliseconds
-                    };
+                    });
                 }
 
                 string lastError = "";
@@ -577,9 +603,21 @@ namespace PeakRoomStatus
                             () => session.GetTicketHexAsync(3527290), session.SteamId!.ToString());
                         long photonMs = swPhoton.ElapsedMilliseconds;
 
+                        // 首次“房间不存在/已关闭”时复检一次（主机刚建房/重建/掉线重连的瞬时误判），两次都失败才记死码
+                        if (outcome.ExitCode == 1)
+                        {
+                            Console.WriteLine($"[check] {DateTime.Now:HH:mm:ss} code={c} region={region} acct={acct.Name} slot={slot} first exit=1: {outcome.Detail} → 200ms 后复检");
+                            try { await Task.Delay(200); } catch { }
+                            outcome = await PhotonPool.CheckAsync(acct.Id, region, slot, c,
+                                () => session.GetTicketHexAsync(3527290), session.SteamId!.ToString());
+                            photonMs = swPhoton.ElapsedMilliseconds;
+                            Console.WriteLine($"[check] {DateTime.Now:HH:mm:ss} code={c} region={region} acct={acct.Name} slot={slot} recheck exit={outcome.ExitCode}: {outcome.Detail}");
+                        }
+
                         if (outcome.ExitCode == 3)
                         {
                             // 连接/认证类错误：丢弃该账号的连接，尝试下一个账号（主备切换 / 回退）
+                            Console.WriteLine($"[check] {DateTime.Now:HH:mm:ss} code={c} region={region} acct={acct.Name} slot={slot} attempt failed(exit=3): {outcome.Detail}");
                             lastError = outcome.Detail;
                             await DropAccountSessionAsync(acct.Id);
                             continue;
@@ -614,31 +652,44 @@ namespace PeakRoomStatus
                             HasRotation = rot != null,
                             RotationIndex = rot != null ? MapRotationTable.IndexOfScene(outcome.SceneName) : -1,
                             Biomes = rot?.Biomes.Select(MapRotationTable.BiomeName).ToArray() ?? Array.Empty<string>(),
-                            BiomeVariants = rot?.Variants ?? Array.Empty<string>()
+                            BiomeVariants = rot?.Variants ?? Array.Empty<string>(),
+                            HostName = outcome.HostName,
+                            HostSteamId = outcome.HostSteamId,
+                            PlayerNames = outcome.PlayerNames
                         };
                         if (rot != null)
+                        {
                             result.Detail += "；轮替群系=" + string.Join("/", result.Biomes.Select(Translations.Translate));
+                            if (result.HasMap && result.MapSegment >= 0 && result.MapSegment < rot.Biomes.Length)
+                            {
+                                string oldMap = PeakGameData.SegmentName(outcome.MapSegment);
+                                string biomeRaw = MapRotationTable.BiomeName(rot.Biomes[result.MapSegment]);
+                                if (!string.IsNullOrEmpty(oldMap) && !string.IsNullOrEmpty(biomeRaw))
+                                    result.Detail = result.Detail.Replace("；地图=" + oldMap, "；地图=" + biomeRaw);
+                            }
+                        }
 
                         if (result.ExitCode == 1) MarkDead(c);        // 不存在 / 已关闭 → 负缓存
                         else if (result.ExitCode == 0) ClearDeadCode(c); // 存活 → 撤销负缓存
 
-                        return result;
+                        return LogCheck(result);
                     }
                     catch (Exception ex)
                     {
+                        Console.WriteLine($"[check] {DateTime.Now:HH:mm:ss} code={c} region={region} acct={acct.Name} slot={slot} exception: {ex.Message}");
                         lastError = ex.Message;
                         try { await DropAccountSessionAsync(acct.Id); } catch { }
                     }
                 }
 
-                return new RoomCheckResult
+                return LogCheck(new RoomCheckResult
                 {
                     Code = c,
                     Region = region,
                     ExitCode = 4,
                     Detail = (anyConnected ? "所有账号查询失败: " : "没有已登录的 Steam 账号: ") + lastError,
                     TotalMs = swTotal.ElapsedMilliseconds
-                };
+                });
             }
             finally { ReleaseQueue(slot); }
         }

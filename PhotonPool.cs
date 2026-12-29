@@ -26,6 +26,9 @@ namespace PeakRoomStatus
         public int MapSegment = -1;        // Segment 枚举值（0=Beach … 6=Void）
         public bool HasScene;
         public string SceneName = "";      // 房间自定义属性 curScn（主机加载的场景名，如 Level_12）
+        public string HostName = "";       // 房主（MasterClient）昵称（Steam 昵称）
+        public string HostSteamId = "";    // 房主 SteamID（Photon UserId / UserID 属性）
+        public string[] PlayerNames = Array.Empty<string>();   // 房间里其他玩家昵称（已排除本程序登录的 Steam 账号）
     }
 
     /// <summary>
@@ -189,6 +192,7 @@ namespace PeakRoomStatus
     internal sealed class PhotonRegionConnection : IDisposable
     {
         private readonly LoadBalancingClient _client;
+        private readonly string _steamId;
         private readonly CallbackTarget _target;
         private readonly object _sync = new();
         private readonly CancellationTokenSource _pumpCts = new();
@@ -215,6 +219,7 @@ namespace PeakRoomStatus
         public PhotonRegionConnection(string region, string ticketHex, string steamId)
         {
             _client = new LoadBalancingClient(ConnectionProtocol.Udp);
+            _steamId = steamId;
             _target = new CallbackTarget(this);
             _client.AddCallbackTarget(_target);
             _client.EventReceived += OnClientEvent;
@@ -396,6 +401,36 @@ namespace PeakRoomStatus
                         }
 
                         int players = Math.Max(0, _playerCount - 1);   // 假客户端自己不算
+                        string hostName = "";
+                        string hostSteamId = "";
+                        var playerNames = new List<string>();
+                        try
+                        {
+                            var room = _client.CurrentRoom;
+                            if (room != null && room.Players != null)
+                            {
+                                if (room.Players.TryGetValue(room.MasterClientId, out var host) && host != null)
+                                {
+                                    hostName = host.NickName ?? "";
+                                    hostSteamId = host.UserId ?? "";
+                                    if (string.IsNullOrEmpty(hostSteamId) && host.CustomProperties != null && host.CustomProperties.TryGetValue("UserID", out object? uid) && uid != null)
+                                        hostSteamId = uid.ToString() ?? "";
+                                }
+                                int localActor = _client.LocalPlayer?.ActorNumber ?? 0;
+                                foreach (var kv in room.Players)
+                                {
+                                    var pl = kv.Value;
+                                    if (pl == null) continue;
+                                    if (kv.Key == localActor) continue;                       // 排除自己（探测用玩家）
+                                    string uid = pl.UserId ?? "";
+                                    if (uid.Length > 0 && uid == _steamId) continue;          // 排除登录用的 Steam 账号
+                                    string nm = (pl.NickName ?? "").Trim();
+                                    if (nm.Length == 0) continue;                             // 探针昵称是空串
+                                    playerNames.Add(nm);
+                                }
+                            }
+                        }
+                        catch { }
                         string sceneName = "";
                         try
                         {
@@ -428,7 +463,10 @@ namespace PeakRoomStatus
                                 HasMap = _rpcMap,
                                 MapSegment = _mapSegmentValue,
                                 HasScene = sceneName.Length > 0,
-                                SceneName = sceneName
+                                SceneName = sceneName,
+                                HostName = hostName,
+                                HostSteamId = hostSteamId,
+                                PlayerNames = playerNames.ToArray()
                             };
                         }
                         outcome.Detail = BuildAliveDetail(outcome);
@@ -475,6 +513,8 @@ namespace PeakRoomStatus
             if (!inAirport && o.HasAscent) sb.Append($"；难度层级={o.Ascent}（{PeakGameData.DifficultyText(true, o.Ascent)}）");
             if (!inAirport && o.HasMap) sb.Append($"；地图={PeakGameData.SegmentName(o.MapSegment)}");
             if (o.HasScene) sb.Append($"；场景={o.SceneName}");
+            if (!string.IsNullOrEmpty(o.HostName)) sb.Append($"；房主={o.HostName}");
+            if (o.PlayerNames.Length > 0) sb.Append("；玩家=" + string.Join("、", o.PlayerNames));
             if (!inAirport && o.HasRunSettings)
             {
                 var rs = PeakGameData.ParseRunSettings(o.RunSettingsRaw);
@@ -494,7 +534,7 @@ namespace PeakRoomStatus
                 return new RoomProbeOutcome
                 {
                     ExitCode = 0,
-                    Detail = $"房间存活（returnCode={returnCode}, message={message}）；当前人数={full}",
+                    Detail = $"房间存活（returnCode={returnCode}, message={message}）；满人（实际人数/上限未知）",
                     Full = true,
                     PlayerCount = full,
                     MaxPlayers = full

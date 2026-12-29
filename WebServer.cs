@@ -37,29 +37,71 @@ namespace PeakRoomStatus
     {
         private static readonly object Gate = new();
 
-        // 管理员登录失败限流（全局：1 分钟内最多 5 次失败）
+        // 管理员登录失败限流（按 IP：1 分钟内最多 5 次失败）
         private static readonly object LoginThrottleLock = new();
-        private static readonly Queue<DateTime> LoginFailures = new();
+        private static readonly Dictionary<string, Queue<DateTime>> LoginFailuresByIp = new(StringComparer.OrdinalIgnoreCase);
+        private const int LoginMaxFailuresPerMinute = 5;
 
-        private static bool LoginThrottled()
+        /// <summary>取客户端 IP：优先 X-Real-IP（OpenResty 用 $remote_addr 设置），其次 X-Forwarded-For 第一个，最后 RemoteEndPoint。</summary>
+        private static string ClientIp(HttpListenerContext ctx)
+        {
+            var headers = ctx.Request.Headers;
+            string real = headers["X-Real-IP"] ?? "";
+            if (!string.IsNullOrWhiteSpace(real)) return real.Trim();
+            string xff = headers["X-Forwarded-For"] ?? "";
+            if (!string.IsNullOrWhiteSpace(xff))
+            {
+                int comma = xff.IndexOf(',');
+                return (comma >= 0 ? xff.Substring(0, comma) : xff).Trim();
+            }
+            try { return ctx.Request.RemoteEndPoint?.Address?.ToString() ?? "unknown"; }
+            catch { return "unknown"; }
+        }
+
+        private static bool LoginThrottled(string ip)
         {
             lock (LoginThrottleLock)
             {
                 var now = DateTime.UtcNow;
-                while (LoginFailures.Count > 0 && now - LoginFailures.Peek() > TimeSpan.FromMinutes(1))
-                    LoginFailures.Dequeue();
-                return LoginFailures.Count >= 5;
+                if (!LoginFailuresByIp.TryGetValue(ip, out var failures)) return false;
+                while (failures.Count > 0 && now - failures.Peek() > TimeSpan.FromMinutes(1)) failures.Dequeue();
+                if (failures.Count >= LoginMaxFailuresPerMinute) return true;
+                if (failures.Count == 0) LoginFailuresByIp.Remove(ip);
+                return false;
             }
         }
 
-        private static void NoteLoginFailure()
+        private static void NoteLoginFailure(string ip)
         {
-            lock (LoginThrottleLock) LoginFailures.Enqueue(DateTime.UtcNow);
+            lock (LoginThrottleLock)
+            {
+                var now = DateTime.UtcNow;
+                if (LoginFailuresByIp.Count > 1000) PruneLoginFailuresLocked(now);
+                if (!LoginFailuresByIp.TryGetValue(ip, out var failures))
+                {
+                    failures = new Queue<DateTime>();
+                    LoginFailuresByIp[ip] = failures;
+                }
+                while (failures.Count > 0 && now - failures.Peek() > TimeSpan.FromMinutes(1)) failures.Dequeue();
+                failures.Enqueue(now);
+            }
         }
 
-        private static void ClearLoginFailures()
+        private static void ClearLoginFailures(string ip)
         {
-            lock (LoginThrottleLock) LoginFailures.Clear();
+            lock (LoginThrottleLock) LoginFailuresByIp.Remove(ip);
+        }
+
+        private static void PruneLoginFailuresLocked(DateTime now)
+        {
+            var stale = new List<string>();
+            foreach (var kv in LoginFailuresByIp)
+            {
+                var q = kv.Value;
+                while (q.Count > 0 && now - q.Peek() > TimeSpan.FromMinutes(1)) q.Dequeue();
+                if (q.Count == 0) stale.Add(kv.Key);
+            }
+            foreach (var k in stale) LoginFailuresByIp.Remove(k);
         }
         private static WebAuthState _state = WebAuthState.Idle;
         private static string _message = "尚未登录";
@@ -787,6 +829,9 @@ namespace PeakRoomStatus
                 rotationIndex = result.HasRotation ? (int?)result.RotationIndex : null,
                 biomes = result.HasRotation ? result.Biomes : null,
                 variants = result.HasRotation ? result.BiomeVariants : null,
+                host = string.IsNullOrEmpty(result.HostName) ? null : result.HostName,
+                hostSteamId = string.IsNullOrEmpty(result.HostSteamId) ? null : result.HostSteamId,
+                playerNames = result.PlayerNames,
             });
         }
 
@@ -951,18 +996,20 @@ namespace PeakRoomStatus
                     await WriteJsonAsync(ctx, new { error = "管理员密码错误" });
                     return;
                 }
-                if (LoginThrottled())
+                string ip = ClientIp(ctx);
+                if (LoginThrottled(ip))
                 {
                     await WriteJsonAsync(ctx, new { error = "登录尝试过于频繁，请稍后再试" });
                     return;
                 }
                 if (!AdminAuth.Verify(password))
                 {
-                    NoteLoginFailure();
+                    NoteLoginFailure(ip);
+                    Console.WriteLine($"[admin] {DateTime.Now:HH:mm:ss} 管理员登录失败 ip={ip}");
                     await WriteJsonAsync(ctx, new { error = "管理员密码错误" });
                     return;
                 }
-                ClearLoginFailures();
+                ClearLoginFailures(ip);
                 string token = AdminAuth.CreateSession();
                 SetAdminCookie(ctx, token);
                 await WriteJsonAsync(ctx, new { initialized = true, loggedIn = true });

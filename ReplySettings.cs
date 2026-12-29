@@ -16,10 +16,10 @@ namespace PeakRoomStatus
         private static readonly object Gate = new();
         private static bool _loaded;
 
-        private static string _singleAlive = "{reply}{at}\n{code} 在线:{PlayerNumber} {difficulty}\n{biomes} 当前:{scene}{map}\n";
+        private static string _singleAlive = "{reply}{at}\n{hostName} 在线:{PlayerNumber} {difficulty}\n{biomes} \n当前:{scene}{map}\n玩家:{playerNames}";
         private static string _singleDead = "{reply}房间已离线或不存在";
         private static string _activeHeader = "{reply}{at}\n当前活跃房间:";
-        private static string _activeLine = "{senderName} {code} {PlayerNumber} {difficulty}";
+        private static string _activeLine = "{hostName} {code} {PlayerNumber} {difficulty}";
         private static string _noActive = "{reply}当前没有活跃房间（未找到房间码）";
         private static string _accountCooldown = "{reply}同账号每 {cooldown} 只能查询一次，请 {retry} 秒后再试";
         private static string _groupCooldown = "{reply}{at}\n本群多码查询每 {cooldown} 只能查询一次，请 {retry} 秒后再试";
