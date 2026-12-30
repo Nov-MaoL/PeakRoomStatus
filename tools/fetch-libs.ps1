@@ -55,7 +55,7 @@ function Write-ProtoBytes {
     $ms = New-Object System.IO.MemoryStream
     $ms.WriteByte($Tag)
     [long]$n = $Data.Length
-    while ($n -ge 0x80) { $ms.WriteByte([byte]($n -bor 0x80)); $n = $n -shr 7 }
+    while ($n -ge 0x80) { $ms.WriteByte([byte](($n -band 0x7f) -bor 0x80)); $n = $n -shr 7 }
     $ms.WriteByte([byte]$n)
     $ms.Write($Data, 0, $Data.Length)
     return $ms.ToArray()
