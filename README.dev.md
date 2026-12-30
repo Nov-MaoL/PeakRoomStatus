@@ -37,6 +37,8 @@
 
 ## 构建
 
+> 更新 `libs/` 里的 4 个游戏 DLL：`tools/fetch-libs.ps1`（Windows）/ `tools/fetch-libs.sh`（Linux）会用 DepotDownloader 3.4.0 的 `-filelist` 只下载 PEAK（AppID `3527290`，Windows depot `3527291`）中的 `PEAK_Data/Managed/{UnityEngine.dll,UnityEngine.CoreModule.dll,PhotonRealtime.dll,Photon3Unity3D.dll}`；需要拥有 PEAK 的 Steam 账号（`STEAM_USERNAME`/`STEAM_PASSWORD`，或 `-Qr` / `PEAK_QR=1` 扫码）；不必下载整个游戏。
+
 本地（Windows）：
 
 ```powershell

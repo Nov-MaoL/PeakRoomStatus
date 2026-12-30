@@ -111,6 +111,28 @@ curl -s http://127.0.0.1:18080/mcp \
 - Docker 镜像：`ghcr.io/nov-maol/peakroomstatus:latest`
   - 多架构：`linux/amd64`、`linux/arm64`
 
+## 获取官方 DLL（可选）
+
+构建需要 `libs/` 中的 4 个游戏官方 DLL（`PhotonRealtime.dll`、`Photon3Unity3D.dll`、`UnityEngine.dll`、`UnityEngine.CoreModule.dll`），仓库已附带一份。需要更新或换机器构建时，可用 DepotDownloader 只下载这 4 个文件（不下载整个游戏）：
+
+Linux（云服 / CI）：
+```bash
+STEAM_USERNAME=账号 STEAM_PASSWORD=密码 bash tools/fetch-libs.sh
+# 或扫码登录：
+PEAK_QR=1 bash tools/fetch-libs.sh
+```
+Windows PowerShell：
+```powershell
+$env:STEAM_USERNAME='账号'; $env:STEAM_PASSWORD='密码'; .\tools\fetch-libs.ps1
+# 或扫码登录：
+.\tools\fetch-libs.ps1 -Qr
+```
+
+- 需要一个**拥有 PEAK（AppID `3527290`）的 Steam 账号**；下载 Windows 64 位 depot `3527291`
+- 脚本自动下载 DepotDownloader 3.4.0，并用 `-filelist` 只取 `PEAK_Data/Managed/` 下的上述 4 个文件
+- 首次登录可能需要 Steam Guard 验证：按提示输入验证码，或使用扫码方式
+- 可用环境变量覆盖：`STEAM_USERNAME`、`STEAM_PASSWORD`、`DEPOTDOWNLOADER`（已有 DepotDownloader 路径）、`PEAK_MANIFEST`（指定 manifest）
+
 ## 从源码构建
 
 需要 .NET SDK 10.0。
