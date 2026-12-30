@@ -37,7 +37,8 @@
 
 ## 构建
 
-> 更新 `libs/` 里的 4 个游戏 DLL：`tools/fetch-libs.ps1`（Windows）/ `tools/fetch-libs.sh`（Linux）会用 DepotDownloader 3.4.0 的 `-filelist` 只下载 PEAK（AppID `3527290`，Windows depot `3527291`）中的 `PEAK_Data/Managed/{UnityEngine.dll,UnityEngine.CoreModule.dll,PhotonRealtime.dll,Photon3Unity3D.dll}`；需要拥有 PEAK 的 Steam 账号（`STEAM_USERNAME`/`STEAM_PASSWORD`，或 `-Qr` / `PEAK_QR=1` 扫码）；不必下载整个游戏。
+> 官方 DLL 不随仓库/Release/Docker 镜像分发（csproj 里 `Private="false"` 仅作编译引用；`libs/` 已 gitignore）。运行期 `GameLibs.cs` 启动时检查数据目录 `libs/`（`ROOMCHECK_LIBS_DIR` 可覆盖），缺失或 PICS 查到的官方 depot（AppID 3527290，Windows depot 3527291）manifest 比本地 `libs/game_libs.json` 新时，自动下载 DepotDownloader 3.4.0 并用 `-filelist` 只下载 4 个 DLL（`PEAK_Data/Managed/{PhotonRealtime.dll,Photon3Unity3D.dll,UnityEngine.dll,UnityEngine.CoreModule.dll}`），完成后通过 `AssemblyLoadContext.Resolving` 加载，再启动预热与 OneBot；全流程日志前缀 `[libs]`。
+> 构建前本地/CI 仍需这 4 个 DLL 作为引用：用 `tools/fetch-libs.ps1` / `tools/fetch-libs.sh`（支持 `STEAM_REFRESH_TOKEN`（免密码，写入 DepotDownloader IsolatedStorage `account.config`）、`STEAM_PASSWORD` 或 `-Qr`/`PEAK_QR=1` 扫码）；GitHub Actions 用 Secrets `PEAK_STEAM_ACCOUNT`、`PEAK_REFRESH_TOKEN` 在编译前自动拉取（仅构建用，不打包）。
 
 本地（Windows）：
 
@@ -111,6 +112,8 @@ docker exec rc-web dotnet PeakRoomStatus.dll --create P9TEST99 20
 | `ROOMCHECK_RPC_WAIT_MS` | 等房间 RPC 参数的最长时间（ms），默认 2000，上限 5000；参数到手立即退房 |
 | `ROOMCHECK_CODE_CACHE_FILE` | OneBot 房间码缓存文件，默认同目录 `code_cache.json` |
 | `ROOMCHECK_WEBCRYPTO_KEY_FILE` | RSA 私钥文件，默认同目录 `webcrypto_key.pem` |
+| `ROOMCHECK_LIBS_DIR` | 官方游戏 DLL 的运行期目录，默认数据目录 `libs/` |
+| `DEPOTDOWNLOADER` | 已有 DepotDownloader 可执行文件路径（不设则自动下载到数据目录 `tools/DepotDownloader-3.4.0/`） |
 | `ONEBOT_REVERSE_ENABLED` / `ONEBOT_REVERSE_PORT` | 反向 WebSocket 开关/端口默认值（也可面板配置，默认端口 18081） |
 | `ONEBOT_REVERSE_TOKEN` | 反向 Token 初始值（配置里已有 Token 时以配置为准；首次无值才自动生成） |
 

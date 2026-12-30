@@ -1,6 +1,7 @@
 param(
     [string]$SteamUser = $env:STEAM_USERNAME,
     [string]$SteamPass = $env:STEAM_PASSWORD,
+    [string]$SteamRefreshToken = $env:STEAM_REFRESH_TOKEN,
     [switch]$Qr,
     [string]$DepotDownloader = $env:DEPOTDOWNLOADER,
     [string]$DownloaderVersion = '3.4.0',
@@ -41,12 +42,32 @@ function Resolve-Downloader {
     return $exe
 }
 
+function Find-AssemFilesDir {
+    $rootDir = Join-Path $env:LOCALAPPDATA 'IsolatedStorage'
+    if (-not (Test-Path $rootDir)) { return '' }
+    $hit = Get-ChildItem -Path $rootDir -Recurse -Directory -Filter 'AssemFiles' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+    return ''
+}
+
+function Write-ProtoBytes {
+    param([byte]$Tag, [byte[]]$Data)
+    $ms = New-Object System.IO.MemoryStream
+    $ms.WriteByte($Tag)
+    [long]$n = $Data.Length
+    while ($n -ge 0x80) { $ms.WriteByte([byte]($n -bor 0x80)); $n = $n -shr 7 }
+    $ms.WriteByte([byte]$n)
+    $ms.Write($Data, 0, $Data.Length)
+    return $ms.ToArray()
+}
+
 $dd = Resolve-Downloader
 Write-Host ("DepotDownloader: " + $dd)
 
 if (-not $Qr -and [string]::IsNullOrEmpty($SteamUser)) {
     Write-Host "Usage:"
     Write-Host "  `$env:STEAM_USERNAME='account'; `$env:STEAM_PASSWORD='password'; .\tools\fetch-libs.ps1"
+    Write-Host "  `$env:STEAM_USERNAME='account'; `$env:STEAM_REFRESH_TOKEN='token'; .\tools\fetch-libs.ps1   (no password needed)"
     Write-Host "  or: .\tools\fetch-libs.ps1 -Qr        (scan QR with Steam mobile app)"
     Write-Host "Optional: -DepotDownloader <path> -KeepDownload -Manifest <id>"
     exit 2
@@ -58,10 +79,33 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $filelist = Join-Path $work 'files.txt'
 Set-Content -Path $filelist -Value $files -Encoding ASCII
 
+$useToken = (-not $Qr) -and (-not [string]::IsNullOrEmpty($SteamRefreshToken))
+if ($useToken) {
+    $iso = Find-AssemFilesDir
+    if (-not $iso) {
+        & $dd -V *> $null
+        $iso = Find-AssemFilesDir
+    }
+    if (-not $iso) { throw "Cannot locate DepotDownloader IsolatedStorage AssemFiles directory" }
+    $acctBytes = [Text.Encoding]::UTF8.GetBytes($SteamUser)
+    $tokBytes = [Text.Encoding]::UTF8.GetBytes($SteamRefreshToken)
+    $entry = (Write-ProtoBytes 0x0a $acctBytes) + (Write-ProtoBytes 0x12 $tokBytes)
+    $msg = Write-ProtoBytes 0x22 ([byte[]]$entry)
+    $cfg = Join-Path $iso 'account.config'
+    $fs = [IO.File]::Create($cfg)
+    try {
+        $ds = New-Object IO.Compression.DeflateStream($fs, [IO.Compression.CompressionLevel]::Optimal)
+        try { $ds.Write($msg, 0, $msg.Length) } finally { $ds.Dispose() }
+    } finally { $fs.Dispose() }
+    Write-Host "Seeded DepotDownloader token for $SteamUser"
+}
+
 $ddArgs = @('-app', $AppId, '-depot', $DepotId, '-os', 'windows', '-osarch', '64', '-filelist', $filelist, '-dir', $out)
 if ($Manifest) { $ddArgs += @('-manifest', $Manifest) }
 if ($Qr) {
     $ddArgs += '-qr'
+} elseif ($useToken) {
+    $ddArgs += @('-username', $SteamUser, '-remember-password')
 } else {
     $ddArgs += @('-username', $SteamUser)
     if (-not [string]::IsNullOrEmpty($SteamPass)) { $ddArgs += @('-password', $SteamPass) }

@@ -49,7 +49,7 @@ docker run -d --name rc-web --restart unless-stopped --network host \
 3. 在「Steam 登录」中使用账号密码或二维码登录 Steam
 4. 在「查房间码」中查询 8 位房间码
 
-数据目录 `/data` 包含 `steam.session.json`、`accounts.json`、`admin.json`、`apikey.txt`、`settings.json`、`replies.json`、`onebot.config.json`、`dead_codes.json`、`code_cache.json`、`webcrypto_key.pem`、`bypass_qq.json`、`translations.json`（如有）等文件，建议持久化挂载。
+数据目录 `/data` 包含 `steam.session.json`、`accounts.json`、`admin.json`、`apikey.txt`、`settings.json`、`replies.json`、`onebot.config.json`、`dead_codes.json`、`code_cache.json`、`webcrypto_key.pem`、`bypass_qq.json`、`translations.json`（如有）、`libs/`（自动下载的官方 DLL 与 `game_libs.json`）、`tools/`（DepotDownloader）等，建议持久化挂载。
 
 ## 环境变量
 
@@ -63,6 +63,8 @@ docker run -d --name rc-web --restart unless-stopped --network host \
 | `ROOMCHECK_RPC_WAIT_MS` | 等待房间 RPC 参数的最长时间（默认 2000 ms，参数到手立即退出） |
 | `ONEBOT_WS_URL` / `ONEBOT_ACCESS_TOKEN` | OneBot 11 正向 WebSocket 配置（也可在面板配置） |
 | `ONEBOT_REVERSE_ENABLED` / `ONEBOT_REVERSE_PORT` | OneBot 11 反向 WebSocket 开关与端口（默认 18081；也可在面板配置） |
+| `ROOMCHECK_LIBS_DIR` | 官方 DLL 存放目录，默认数据目录下 `libs/` |
+| `DEPOTDOWNLOADER` | 已有 DepotDownloader 可执行文件路径（默认自动下载到数据目录 `tools/`） |
 
 完整环境变量与开发说明见 [README.dev.md](README.dev.md)。
 
@@ -111,27 +113,31 @@ curl -s http://127.0.0.1:18080/mcp \
 - Docker 镜像：`ghcr.io/nov-maol/peakroomstatus:latest`
   - 多架构：`linux/amd64`、`linux/arm64`
 
-## 获取官方 DLL（可选）
+## 官方 DLL（运行时自动获取）
 
-构建需要 `libs/` 中的 4 个游戏官方 DLL（`PhotonRealtime.dll`、`Photon3Unity3D.dll`、`UnityEngine.dll`、`UnityEngine.CoreModule.dll`），仓库已附带一份。需要更新或换机器构建时，可用 DepotDownloader 只下载这 4 个文件（不下载整个游戏）：
+程序运行需要的 4 个 PEAK 官方 DLL（`PhotonRealtime.dll`、`Photon3Unity3D.dll`、`UnityEngine.dll`、`UnityEngine.CoreModule.dll`）**不随仓库、安装包或 Docker 镜像分发**：
 
-Linux（云服 / CI）：
+- 启动时检查数据目录 `libs/`（可用 `ROOMCHECK_LIBS_DIR` 覆盖）；缺失时自动用当前 Steam 账号的 refresh token 下载（DepotDownloader `-filelist` 只取这 4 个文件，不下载整个游戏）
+- 每次启动用 SteamKit2 PICS 查询官方 depot 最新 manifest，与 `libs/game_libs.json` 比较，**检测到版本落后会自动下载新版**；下载完成后才启动预热与 OneBot
+- 需要 `拥有 PEAK（AppID 3527290）的 Steam 账号`；下载 Windows 64 位 depot `3527291`
+- 全新安装且未登录 Steam 时，Web 页面登录 Steam 后会自动触发下载
+
+构建时（编译期）仍需要这 4 个 DLL 作为引用（它们不会进入最终产物）。可手动获取：
+
+Linux：
 ```bash
+STEAM_USERNAME=账号 STEAM_REFRESH_TOKEN=token bash tools/fetch-libs.sh
+# 或密码 / 扫码：
 STEAM_USERNAME=账号 STEAM_PASSWORD=密码 bash tools/fetch-libs.sh
-# 或扫码登录：
 PEAK_QR=1 bash tools/fetch-libs.sh
 ```
 Windows PowerShell：
 ```powershell
-$env:STEAM_USERNAME='账号'; $env:STEAM_PASSWORD='密码'; .\tools\fetch-libs.ps1
-# 或扫码登录：
-.\tools\fetch-libs.ps1 -Qr
+$env:STEAM_USERNAME='账号'; $env:STEAM_REFRESH_TOKEN='token'; .\tools\fetch-libs.ps1
+# 或 .\tools\fetch-libs.ps1 -Qr
 ```
 
-- 需要一个**拥有 PEAK（AppID `3527290`）的 Steam 账号**；下载 Windows 64 位 depot `3527291`
-- 脚本自动下载 DepotDownloader 3.4.0，并用 `-filelist` 只取 `PEAK_Data/Managed/` 下的上述 4 个文件
-- 首次登录可能需要 Steam Guard 验证：按提示输入验证码，或使用扫码方式
-- 可用环境变量覆盖：`STEAM_USERNAME`、`STEAM_PASSWORD`、`DEPOTDOWNLOADER`（已有 DepotDownloader 路径）、`PEAK_MANIFEST`（指定 manifest）
+GitHub Actions 构建使用仓库 Secrets `PEAK_STEAM_ACCOUNT` 与 `PEAK_REFRESH_TOKEN` 在构建前自动下载（仅编译用，不进入 Release/Docker 产物）。
 
 ## 从源码构建
 

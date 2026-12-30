@@ -112,6 +112,27 @@ namespace PeakRoomStatus
         private static TaskCompletionSource<string>? _codeTcs;
         private static CancellationTokenSource? _outerCts;
 
+        private static int _servicesStarted;
+
+        private static void StartBackgroundServices()
+        {
+            if (Interlocked.Exchange(ref _servicesStarted, 1) != 0) return;
+            Console.WriteLine("[libs] 游戏运行库就绪，启动预热与 OneBot");
+            OneBotBridge.StartIfConfigured();
+            _ = Task.Run(() => CheckService.WarmupAllAsync());
+        }
+
+        private static void TriggerGameLibsEnsure()
+        {
+            if (GameLibs.Ready) return;
+            _ = Task.Run(async () =>
+            {
+                Console.WriteLine("[libs] 检测到 Steam 登录会话，尝试下载/更新游戏 DLL…");
+                if (await GameLibs.EnsureUpToDateAsync()) StartBackgroundServices();
+                else Console.WriteLine("[libs] 下载失败: " + GameLibs.Error);
+            });
+        }
+
         public static async Task<int> RunAsync(string[] args)
         {
             string portStr = (Environment.GetEnvironmentVariable("ROOMCHECK_PORT") ?? "").Trim();
@@ -139,11 +160,14 @@ namespace PeakRoomStatus
 
             Console.WriteLine($"PeakRoomStatus web UI listening on {prefix}");
 
-            // OneBot 11 桥（反向？不，正向 WebSocket 客户端）：设置 ONEBOT_WS_URL 时启用
-            OneBotBridge.StartIfConfigured();
-
-            // 启动预热：后台连接所有 Photon 区域（默认开启），首次查询不用等建连
-            _ = Task.Run(() => CheckService.WarmupAllAsync());
+            // 先检查/准备官方 PEAK DLL（缺失或版本落后时用已登录的 Steam 会话自动下载），完成后再启动预热与 OneBot
+            _ = Task.Run(async () =>
+            {
+                Console.WriteLine("[libs] 正在检查/准备官方 PEAK DLL…");
+                bool ok = await GameLibs.EnsureUpToDateAsync();
+                if (ok) StartBackgroundServices();
+                else Console.WriteLine("[libs] 尚未就绪: " + GameLibs.Error);
+            });
 
             while (true)
             {
@@ -296,6 +320,11 @@ namespace PeakRoomStatus
                 }
                 else if (path == "/mcp")
                 {
+                    if (!GameLibs.Ready)
+                    {
+                        await WriteJsonAsync(ctx, new { error = "游戏运行库尚未就绪（缺少官方 DLL 或正在自动下载）: " + (GameLibs.Error.Length > 0 ? GameLibs.Error : GameLibs.Status) });
+                        return;
+                    }
                     await McpServer.HandleAsync(ctx);
                 }
                 else
@@ -360,6 +389,10 @@ namespace PeakRoomStatus
                     hasSession,
                     loggedAccounts,
                     qr = _state == WebAuthState.WaitingQrScan ? _qrDataUrl : null,
+                    libsReady = GameLibs.Ready,
+                    libsStatus = GameLibs.Status,
+                    libsError = GameLibs.Error,
+                    libsManifest = GameLibs.ManifestId,
                 };
             }
         }
@@ -522,6 +555,7 @@ namespace PeakRoomStatus
 
                 var acct = AccountStore.RegisterLogin(result.AccountName);
                 SteamAuthSession.SaveCache(acct.SessionFile, result.AccountName, result.RefreshToken, result.NewGuardData ?? "");
+                TriggerGameLibsEnsure();
 
                 lock (Gate)
                 {
@@ -638,6 +672,7 @@ namespace PeakRoomStatus
 
                 var acct = AccountStore.RegisterLogin(result.AccountName);
                 SteamAuthSession.SaveCache(acct.SessionFile, result.AccountName, result.RefreshToken, result.NewGuardData ?? "");
+                TriggerGameLibsEnsure();
                 Console.WriteLine($"[auth {DateTime.Now:HH:mm:ss}] 登录成功 {result.AccountName} → 账号 {acct.Id}");
 
                 lock (Gate)
@@ -782,6 +817,11 @@ namespace PeakRoomStatus
 
         private static async Task HandleCheckAsync(HttpListenerContext ctx)
         {
+            if (!GameLibs.Ready)
+            {
+                await WriteJsonAsync(ctx, new { error = "游戏运行库尚未就绪（缺少官方 DLL 或正在自动下载）: " + (GameLibs.Error.Length > 0 ? GameLibs.Error : GameLibs.Status) });
+                return;
+            }
             var form = await ReadFormAsync(ctx);
             if (!TryField(form, "code", out string code, out string derr))
             {

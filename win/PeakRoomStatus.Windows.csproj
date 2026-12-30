@@ -28,10 +28,10 @@
     <PackageReference Include="SteamKit2" Version="3.5.0" />
     <PackageReference Include="QRCoder" Version="1.10.0" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" />
-    <Reference Include="PhotonRealtime" HintPath="..\libs\PhotonRealtime.dll" Private="true" />
-    <Reference Include="Photon3Unity3D" HintPath="..\libs\Photon3Unity3D.dll" Private="true" />
-    <Reference Include="UnityEngine.CoreModule" HintPath="..\libs\UnityEngine.CoreModule.dll" Private="true" />
-    <Reference Include="UnityEngine" HintPath="..\libs\UnityEngine.dll" Private="true" />
+    <Reference Include="PhotonRealtime" HintPath="..\libs\PhotonRealtime.dll" Private="false" />
+    <Reference Include="Photon3Unity3D" HintPath="..\libs\Photon3Unity3D.dll" Private="false" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="..\libs\UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="UnityEngine" HintPath="..\libs\UnityEngine.dll" Private="false" />
   </ItemGroup>
 
   <ItemGroup>

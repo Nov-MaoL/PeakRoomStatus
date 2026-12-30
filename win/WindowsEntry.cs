@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -15,6 +15,7 @@ namespace PeakRoomStatus
         [STAThread]
         private static void Main(string[] args)
         {
+            GameLibs.RegisterResolver();
             string dataDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "PeakRoomStatus");

@@ -1,4 +1,4 @@
-bin/
+﻿bin/
 obj/
 win/bin/
 win/obj/
@@ -9,3 +9,4 @@ publish/
 *.user
 *.suo
 *.log
+libs/

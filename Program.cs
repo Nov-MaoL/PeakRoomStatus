@@ -9,8 +9,6 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using ExitGames.Client.Photon;
-using Photon.Realtime;
 using SteamKit2;
 using SteamKit2.Authentication;
 using SteamKit2.Discovery;
@@ -41,7 +39,7 @@ namespace PeakRoomStatus
             string v = (Environment.GetEnvironmentVariable("PEAK_APP_VERSION") ?? "").Trim();
             return v.Length > 0 ? v : "3.2_2.49";
         }
-        private const uint PeakAppId = 3527290;
+        internal const uint PeakAppId = 3527290;
 
         private static readonly string[] Regions =
         {
@@ -49,15 +47,9 @@ namespace PeakRoomStatus
             "in", "jp", "sa", "kr", "tr", "ru", "rue", "hk"
         };
 
-        private static LoadBalancingClient _client = null!;
-        private static string _code = "";
-        private static bool _createMode;
-        private static int _holdSeconds = 15;
-        private static int _state;
-        private static string _detail = "";
-
         private static int Main(string[] args)
         {
+            GameLibs.RegisterResolver();
             // 不带参数（容器默认）或 --web：启动内置 Web 登录/查码页
             if (args.Length == 0 || args[0] == "--web")
                 return WebServer.RunAsync(args).GetAwaiter().GetResult();
@@ -67,6 +59,8 @@ namespace PeakRoomStatus
 
         internal static async Task<int> MainAsync(string[] args)
         {
+            bool createMode = false;
+            int holdSeconds = 15;
             if (args.Length >= 1 && args[0] == "--create")
             {
                 if (args.Length < 2)
@@ -74,8 +68,8 @@ namespace PeakRoomStatus
                     Console.WriteLine("用法: PeakRoomStatus --create <8位房间码> [保持秒数]");
                     return 2;
                 }
-                _createMode = true;
-                if (args.Length >= 3 && int.TryParse(args[2], out int hold)) _holdSeconds = hold;
+                createMode = true;
+                if (args.Length >= 3 && int.TryParse(args[2], out int hold)) holdSeconds = hold;
                 args = new[] { args[1] };
             }
 
@@ -85,15 +79,15 @@ namespace PeakRoomStatus
                 return 2;
             }
 
-            _code = args[0].Trim().ToUpperInvariant();
-            if (_code.Length != 8)
+            string code = args[0].Trim().ToUpperInvariant();
+            if (code.Length != 8)
             {
                 Console.WriteLine("房间码应为 8 位");
                 return 2;
             }
 
-            string region = RegionForCode(_code);
-            Console.WriteLine($"房间码: {_code}  区域: {region}");
+            string region = RegionForCode(code);
+            Console.WriteLine($"房间码: {code}  区域: {region}");
 
             await using var session = new SteamAuthSession();
             try
@@ -119,210 +113,20 @@ namespace PeakRoomStatus
             }
             Console.WriteLine($"Steam Auth Ticket: {ticketHex.Length / 2} 字节");
 
-            return await PhotonCheckAsync(_code, region, ticketHex, session.SteamId!.ToString(), _createMode, _holdSeconds);
+            if (!await GameLibs.EnsureUpToDateAsync(session.AccountName, session.RefreshToken))
+            {
+                Console.WriteLine("游戏运行库未就绪: " + GameLibs.Error);
+                return 4;
+            }
+            return await PhotonCli.PhotonCheckAsync(code, region, ticketHex, session.SteamId!.ToString(), createMode, holdSeconds);
         }
 
         internal static string RegionForCode(string code)
             => Regions[Math.Clamp(char.ToUpperInvariant(code[0]) - 'A', 0, Regions.Length - 1)];
 
         internal static string[] RegionList => Regions;
-
-        /// <summary>Photon 房间存活检测（使用回调静态字段，调用方需串行）。</summary>
-        internal static async Task<int> PhotonCheckAsync(string code, string region, string ticketHex, string steamId, bool createMode, int holdSeconds)
-        {
-            await Task.CompletedTask;
-            _code = code;
-            _createMode = createMode;
-            _holdSeconds = holdSeconds;
-            _state = 0;
-            _detail = "";
-
-            try
-            {
-                _client = new LoadBalancingClient(ConnectionProtocol.Udp);
-                _client.AddCallbackTarget(new Callbacks());
-                _client.AuthValues = new AuthenticationValues
-                {
-                    UserId = steamId,
-                    AuthType = CustomAuthenticationType.Steam
-                };
-                _client.AuthValues.AddAuthParameter("ticket", ticketHex);
-
-                // 让房间里的玩家看不到加入/退出提示：
-                //   PEAK 的 PlayerConnectionLog 收到加入/离开事件后，会调
-                //   PhotonUtility.IsOnPlatform(player, cb) —— 协程会一直等该玩家的
-                //   CustomProperties["PlatformFamily"]，等不到就永不回调 → NotifyMessage 不执行。
-                //   所以**不要**给假客户端设 CustomProperties。
-                //   昵称留空（Photon 不会发送 PlayerProperties[255]）；OnPlayerLeftRoom 的提示同样等不到 PlatformFamily。
-                _client.NickName = "";
-
-                var settings = new AppSettings
-                {
-                    AppIdRealtime = AppId,
-                    AppVersion = AppVersion,
-                    UseNameServer = true,
-                    FixedRegion = region,
-                    Protocol = ConnectionProtocol.Udp,
-                    EnableProtocolFallback = true,
-                    AuthMode = AuthModeOption.Auth,
-                    // 关掉 Photon 自己的日志：它的 DebugReturn 会调 UnityEngine.Debug，
-                    // 脱离 Unity 运行时是 ECall，会直接抛 SecurityException。
-                    NetworkLogging = DebugLevel.OFF
-                };
-
-                if (!_client.ConnectUsingSettings(settings))
-                {
-                    Console.WriteLine("连接请求发送失败");
-                    return 3;
-                }
-
-                var sw = Stopwatch.StartNew();
-                while (sw.Elapsed < TimeSpan.FromSeconds(15) && _state == 0)
-                {
-                    _client.Service();
-                    Thread.Sleep(10);
-                }
-
-                if (_state == 0)
-                {
-                    Console.WriteLine($"超时（state={_client.State}）");
-                    return 3;
-                }
-
-                Console.WriteLine(_detail);
-
-                // 自测：创建成功后保持房间存活一段时间，方便另开进程查
-                if (_createMode && _state == 1)
-                {
-                    var hold = Stopwatch.StartNew();
-                    while (hold.Elapsed < TimeSpan.FromSeconds(_holdSeconds))
-                    {
-                        _client.Service();
-                        Thread.Sleep(10);
-                    }
-                    Console.WriteLine("测试房间保持结束，断开");
-                }
-
-                return _state == 1 ? 0 : (_state == 2 ? 1 : 3);
-            }
-            finally
-            {
-                try { _client?.Disconnect(); } catch { }
-            }
-        }
-
-        private sealed class Callbacks : IConnectionCallbacks, IMatchmakingCallbacks
-        {
-            public void OnConnected() { }
-
-            public void OnConnectedToMaster()
-            {
-                if (_createMode)
-                {
-                    int maxPlayers = 4;
-                    if (int.TryParse((Environment.GetEnvironmentVariable("ROOMCHECK_CREATE_MAX_PLAYERS") ?? "").Trim(), out int mv) && mv > 0) maxPlayers = mv;
-                    var opts = new RoomOptions
-                    {
-                        IsVisible = false,
-                        IsOpen = true,
-                        MaxPlayers = maxPlayers,
-                        EmptyRoomTtl = 0
-                    };
-                    if (!_client.OpCreateRoom(new EnterRoomParams { RoomName = _code, RoomOptions = opts }))
-                    {
-                        _state = 3;
-                        _detail = "OpCreateRoom 调用失败";
-                    }
-                    return;
-                }
-
-                var p = new EnterRoomParams { RoomName = _code };
-                if (!_client.OpJoinRoom(p))
-                {
-                    _state = 3;
-                    _detail = "OpJoinRoom 调用失败";
-                }
-            }
-
-            public void OnDisconnected(DisconnectCause cause)
-            {
-                if (_state == 0)
-                {
-                    _state = 3;
-                    _detail = $"连接断开: {cause} ({_client.DisconnectMessage})";
-                }
-            }
-
-            public void OnRegionListReceived(RegionHandler regionHandler) { }
-            public void OnCustomAuthenticationResponse(Dictionary<string, object> data) { }
-            public void OnCustomAuthenticationFailed(string debugMessage)
-            {
-                _state = 3;
-                _detail = "认证失败: " + debugMessage;
-            }
-
-            public void OnFriendListUpdate(List<FriendInfo> friendList) { }
-
-            public void OnCreatedRoom()
-            {
-                if (!_createMode) return;
-                _state = 1;
-                _detail = $"已创建测试房间 {_code}（保持 {_holdSeconds} 秒）";
-                CheckService.ClearDeadCode(_code);   // 新开的房撤销失效缓存
-            }
-
-            public void OnCreateRoomFailed(short returnCode, string message)
-            {
-                if (!_createMode) return;
-                _state = 3;
-                _detail = $"创建房间失败（returnCode={returnCode}, message={message}）";
-            }
-
-            public void OnJoinedRoom()
-            {
-                if (_createMode) return;   // 创建者也会收到 OnJoinedRoom，不覆盖创建结果
-                _state = 1;
-                // 判定用的假客户端自己也算在 PlayerCount 里，显示时减掉
-                int realPlayers = Math.Max(0, (_client.CurrentRoom?.PlayerCount ?? 1) - 1);
-                _detail = $"房间存活（成功加入，已立即断开）；当前人数={realPlayers}";
-            }
-
-            public void OnJoinRoomFailed(short returnCode, string message)
-            {
-                if (returnCode == ErrorCode.GameDoesNotExist)
-                {
-                    _state = 2;
-                    _detail = $"房间不存在（returnCode={returnCode}, message={message}）";
-                }
-                else if (returnCode == ErrorCode.GameFull)
-                {
-                    _state = 1;
-                    _detail = $"房间存活但已满（returnCode={returnCode}, message={message}）";
-                }
-                else if (returnCode == ErrorCode.GameClosed)
-                {
-                    _state = 2;
-                    _detail = $"房间已关闭（returnCode={returnCode}, message={message}）";
-                }
-                else if (returnCode == 32746)
-                {
-                    // 已在该房间（同一 SteamID 自测时出现）——说明房间存在
-                    _state = 1;
-                    _detail = $"房间存活（已在该房间内）（returnCode={returnCode}, message={message}）";
-                }
-                else
-                {
-                    _state = 3;
-                    _detail = $"加入失败（returnCode={returnCode}, message={message}）";
-                }
-            }
-
-            public void OnJoinRandomFailed(short returnCode, string message) { }
-            public void OnLeftRoom() { }
-        }
     }
 
-    /// <summary>SteamKit2 协议登录 + 取 Auth Session Ticket（票在 Dispose 时取消）。</summary>
     internal sealed class SteamAuthSession : IAsyncDisposable
     {
         private SteamClient _client = null!;
@@ -334,6 +138,8 @@ namespace PeakRoomStatus
         private SteamAuthTicket.TicketInfo? _ticketInfo;
 
         public SteamID? SteamId { get; private set; }
+        public string AccountName { get; private set; } = "";
+        public string RefreshToken { get; private set; } = "";
 
         public static async Task<SteamAuthSession> CreateAsync()
         {
@@ -439,6 +245,8 @@ namespace PeakRoomStatus
                 Console.WriteLine("Steam 认证成功，已保存会话缓存");
             }
 
+            AccountName = username;
+            RefreshToken = refreshToken;
             // 用 refresh token 做协议登录（LogOnDetails.AccessToken 要的就是 AuthPollResult.RefreshToken）
             _user.LogOn(new SteamUser.LogOnDetails
             {
