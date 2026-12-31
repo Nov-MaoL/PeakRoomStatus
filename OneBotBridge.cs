@@ -633,8 +633,10 @@ namespace PeakRoomStatus
             }
             else if (messageType == "private")
             {
-                if (codes.Count > 0) OneBotCodeCache.Cache(isGroup: false, userId, codes, userId, senderName, messageId);
-                _ = Task.Run(() => HandlePrivateAsync(userId, senderName, messageId, text));
+                // 私聊 E 类（有码 + 其他文字）不接管、只转发 AI：不缓存其中的码
+                if (codes.Count > 0 && HasOnlyRoomCodesAndSpaces(text))
+                    OneBotCodeCache.Cache(isGroup: false, userId, codes, userId, senderName, messageId);
+                _ = Task.Run(() => HandlePrivateAsync(userId, senderName, messageId, text, rawEvent));
             }
         }
 
@@ -803,22 +805,59 @@ namespace PeakRoomStatus
 
         // ---------- 私聊处理 ----------
 
-        private async Task HandlePrivateAsync(long userId, string senderName, long messageId, string messageText)
+        private async Task HandlePrivateAsync(long userId, string senderName, long messageId, string messageText, string rawEventJson)
         {
             await _handleLock.WaitAsync();
             try
             {
                 bool bypass = OneBotPolicy.IsBypass(userId);
+                var directRefs = ExtractRoomCodes(messageText)
+                    .Select(c => new CodeRef { Code = c, SenderId = userId, SenderName = senderName, MessageId = messageId }).ToList();
+                bool direct = directRefs.Count > 0;
+
+                // 私聊与群 @ 相同规则（无 @ 段）：
+                //   B 有文字但无合规房间码 / E 有码但还有其他文字 → 不调用本项目功能，转发下游 AI
+                //   空格/无内容 → 本项目扫该用户 24h 缓存多码查询
+                //   仅一个合规码和空格 → 单码查询；仅多个合规码和空格 → 每码按单码依次回复
+                if (direct)
+                {
+                    if (!HasOnlyRoomCodesAndSpaces(messageText))
+                    {
+                        Console.WriteLine("[onebot] 私聊含房间码但还有其他文字 → 转发下游 AI");
+                        await AiBridge.TryForwardEventAsync(rawEventJson);
+                        return;
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(messageText))
+                {
+                    Console.WriteLine("[onebot] 私聊有文字但无合规房间码 → 转发下游 AI");
+                    await AiBridge.TryForwardEventAsync(rawEventJson);
+                    return;
+                }
+
                 if (!bypass && !CheckService.TryAcquireAccountSlot("qq:" + userId, out int retryAfter))
                 {
                     await SendPrivateTextAsync(userId, messageId, AccountCooldownReply(retryAfter, userId, senderName, messageId));
                     return;
                 }
 
-                var directRefs = ExtractRoomCodes(messageText)
-                    .Select(c => new CodeRef { Code = c, SenderId = userId, SenderName = senderName, MessageId = messageId }).ToList();
-                bool direct = directRefs.Count > 0;
                 var codeRefs = direct ? directRefs : SnapshotCodes(isGroup: false, userId);
+
+                if (direct && codeRefs.Count > 1)
+                {
+                    foreach (var cr in codeRefs)
+                    {
+                        var one = new List<CodeRef> { cr };
+                        var (a1, total1, notice1) = await CheckCodesAsync(one, priority: bypass);
+                        string reply1 = notice1 != null
+                            ? FormatQuerier(notice1, userId, senderName, messageId)
+                            : BuildReply(a1, total1, true, cr.Code, userId, senderName, messageId);
+                        await SendPrivateTextAsync(userId, messageId, reply1);
+                        if (CheckService.IsDeadCodeCached(cr.Code))
+                            _ = Task.Run(() => RecheckDeadCodesAsync(one, isGroup: false, 0, userId, senderName, messageId));
+                    }
+                    return;
+                }
 
                 var (actives, total, notice) = await CheckCodesAsync(codeRefs, priority: bypass);
                 string singleCode = direct && codeRefs.Count == 1 ? codeRefs[0].Code : "";

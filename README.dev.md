@@ -246,7 +246,7 @@ curl -s http://127.0.0.1:18080/mcp -H 'X-API-Key: <key>' -H 'Content-Type: appli
 - 配置：数据目录 `ai.config.json`：`url`/`token`（正向，url 为空=不连）、`reverseEnabled`/`reversePort`（反向，默认 18082）、`reverseToken`（反向 Token，首次启动为空时自动生成 48 位 hex 并保存；重启沿用；`POST /api/ai/reset_token` 或面板按钮重置，逻辑同 OneBot 反向 Token/API Key/RSA 密钥）；环境变量 `AI_WS_URL` / `AI_ACCESS_TOKEN` / `AI_REVERSE_ENABLED` / `AI_REVERSE_PORT` / `AI_REVERSE_TOKEN` 仅作初始值；面板「下游 AI（WebSocket 双向）」可改（`GET/POST /api/ai`，管理员）
 - 正向：本程序作为 **ClientWebSocket 客户端**连接 AI，自动重连（3 秒）；反向：本程序用 `TcpListener + WebSocket.CreateFromStream(IsServer=true)` 监听，握手校验 `Authorization: Bearer <reverseToken>` 或 `?access_token=<reverseToken>`（失败 401）
 - 事件广播给所有已连接的下游 AI（正向 + 反向）；AI 入站动作响应也广播；无任何连接时 `TryForwardEventAsync` 返回 false
-- **群 @ 触发规则**（`messageText` 为 `ExtractText` 结果，@ 段已排除）：
+- **群 @ / 私聊触发规则**（`messageText` 为 `ExtractText` 结果，@ 段已排除；私聊同规则无 @ 段）：
   - A 仅 @ + 空格/无内容 → 本项目 `SnapshotCodes(group)` 扫群 24h 缓存多码查询
   - B @ + 文字但没有合规房间码 → 不调用本项目功能，`AiBridge.TryForwardEventAsync(rawEventJson)` 转发完整事件；未配置/未连接直接返回（无回复）
   - C @ + 恰好一个合规房间码且只有码和空格（`HasOnlyRoomCodesAndSpaces`）→ 本项目单码查询
