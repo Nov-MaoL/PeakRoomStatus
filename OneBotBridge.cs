@@ -710,9 +710,27 @@ namespace PeakRoomStatus
                     .Select(c => new CodeRef { Code = c, SenderId = userId, SenderName = senderName, MessageId = messageId }).ToList();
                 bool direct = directRefs.Count > 0;
 
-                // 被 @ 但没有合规房间码（包括 @ 后无内容/只有空格）→ 把完整 OneBot 事件 JSON 转发给下游 AI；
-                // 转发成功后不再走本程序的群缓存/查码回复；未配置或未连接则保持原逻辑
-                if (!direct && await AiBridge.TryForwardEventAsync(rawEventJson)) return;
+                // 触发规则（@ 信息已由 ExtractText 排除）：
+                //   A. 仅 @ + 空格/无内容 → 本项目接管，扫群 24h 缓存多码查询
+                //   B. @ + 文字但没有合规房间码 → 不调用本项目功能，完整事件转发下游 AI
+                //   C. @ + 恰好一个合规房间码且只有码和空格 → 本项目单码查询
+                //   D. @ + 多个合规房间码且只有码和空格 → 每个码按单码依次回复
+                //   E. 有合规房间码但还有其他文字 → 不接管，完整事件转发下游 AI
+                if (direct)
+                {
+                    if (!HasOnlyRoomCodesAndSpaces(messageText))
+                    {
+                        Console.WriteLine("[onebot] 群 @ 含房间码但还有其他文字 → 转发下游 AI");
+                        await AiBridge.TryForwardEventAsync(rawEventJson);
+                        return;
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(messageText))
+                {
+                    Console.WriteLine("[onebot] 群 @ 有文字但无合规房间码 → 转发下游 AI");
+                    await AiBridge.TryForwardEventAsync(rawEventJson);
+                    return;
+                }
 
                 var codeRefs = direct ? directRefs : SnapshotCodes(isGroup: true, groupId);
                 bool multi = !direct || codeRefs.Select(x => x.Code).Distinct().Count() > 1;
@@ -731,6 +749,23 @@ namespace PeakRoomStatus
                 }
 
                 if (multi && !bypass) OneBotPolicy.MarkGroupMulti(groupId);
+
+                if (direct && codeRefs.Count > 1)
+                {
+                    // D. 多个合规房间码且无其他文字 → 每个码按单码依次查询并回复
+                    foreach (var cr in codeRefs)
+                    {
+                        var one = new List<CodeRef> { cr };
+                        var (a1, total1, notice1) = await CheckCodesAsync(one, priority: bypass);
+                        string reply1 = notice1 != null
+                            ? FormatQuerier(notice1, userId, senderName, messageId)
+                            : BuildReply(a1, total1, true, cr.Code, userId, senderName, messageId);
+                        await SendGroupTextAsync(groupId, userId, messageId, reply1, quote: true);
+                        if (CheckService.IsDeadCodeCached(cr.Code))
+                            _ = Task.Run(() => RecheckDeadCodesAsync(one, isGroup: true, groupId, userId, senderName, messageId));
+                    }
+                    return;
+                }
 
                 var (actives, total, notice) = await CheckCodesAsync(codeRefs, priority: bypass);
                 string singleCode = direct && codeRefs.Count == 1 ? codeRefs[0].Code : "";
@@ -1214,6 +1249,23 @@ namespace PeakRoomStatus
                 if (!ok) return false;
             }
             return true;
+        }
+
+        /// <summary>文本（@ 信息已被 ExtractText 排除）是否只包含合规房间码和空白字符。</summary>
+        private static bool HasOnlyRoomCodesAndSpaces(string text)
+        {
+            bool strict = CodeStrict;
+            var sb = new StringBuilder();
+            int last = 0;
+            foreach (Match m in RoomCodeRegex.Matches(text))
+            {
+                string c = m.Groups[1].Value;
+                if (strict && !IsPeakRoomCode(c)) continue;
+                sb.Append(text, last, m.Index - last);
+                last = m.Index + m.Length;
+            }
+            sb.Append(text, last, text.Length - last);
+            return string.IsNullOrWhiteSpace(sb.ToString());
         }
 
         private static List<string> ExtractRoomCodes(string text)

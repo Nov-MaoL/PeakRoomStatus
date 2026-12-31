@@ -234,7 +234,7 @@ namespace PeakRoomStatus
         <button type="submit" id="aiBtn" class="primary">保存并重连</button>
       </form>
       <p id="aiStatus" class="muted"></p>
-      <p class="muted">群聊被 @ 且消息里没有合规房间码（含 @ 后无内容或只有空格）时，把完整 OneBot 事件 JSON 原样转发给下游 AI（本程序不再自行扫缓存/回复）；AI 可通过同一连接发送 OneBot 动作 JSON（如 <code>{"action":"send_group_msg","params":{...},"echo":"..."}</code>），本程序经当前 OneBot 连接执行并把响应（echo 换成 AI 的 echo）返回给 AI。留空地址并保存 = 停用（未连接/未配置时保持原查码逻辑）。</p>
+      <p class="muted">群 @ 触发规则（@ 信息默认排除）：<b>仅 @ + 空格/无内容</b> → 本项目扫群 24h 缓存多码查询；<b>仅一个合规房间码和空格</b> → 本项目单码查询；<b>仅多个合规房间码和空格</b> → 每个码按单码依次回复；<b>有文字但无合规房间码</b> 或 <b>有房间码但还有其他文字</b> → 不调用本项目功能，把完整 OneBot 事件 JSON 原样转发给下游 AI（若 AI 未配置/未连接则无回复）。AI 可通过同一连接发送 OneBot 动作 JSON（如 <code>{"action":"send_group_msg","params":{...},"echo":"..."}</code>），本程序经当前 OneBot 连接执行并把响应（echo 换成 AI 的 echo）返回给 AI。留空地址并保存 = 停用。</p>
     </section>
 
     <div class="grid-cards">

@@ -243,10 +243,13 @@ curl -s http://127.0.0.1:18080/mcp -H 'X-API-Key: <key>' -H 'Content-Type: appli
 
 - 配置：数据目录 `ai.config.json`（`url` 为空=停用；`token` 可选，连接时带 `Authorization: Bearer`），或环境变量 `AI_WS_URL` / `AI_ACCESS_TOKEN`；面板「下游 AI（WebSocket 双向）」可改（`GET/POST /api/ai`，管理员）
 - 本程序作为 WebSocket **客户端**连接下游 AI，自动重连（3 秒）
-- **触发转发**：`OneBotConnection.HandleGroupMentionAsync` 中 `directRefs = ExtractRoomCodes(messageText)` 为空（即被 @ 没有合规房间码；包括 @ 后无内容/只有空格）时调用 `AiBridge.TryForwardEventAsync(rawEventJson)`：
-  - 发送的是收到的**完整 OneBot 事件 JSON 原文**（单条 WebSocket 文本帧）
-  - 发送成功则直接返回：不再扫群缓存、不发群回复、不占用账号冷却；未配置/未连接/发送失败则回退原逻辑
-  - 带合规房间码的消息不转发，照常查码
+- **群 @ 触发规则**（`messageText` 为 `ExtractText` 结果，@ 段已排除）：
+  - A 仅 @ + 空格/无内容 → 本项目 `SnapshotCodes(group)` 扫群 24h 缓存多码查询
+  - B @ + 文字但没有合规房间码 → 不调用本项目功能，`AiBridge.TryForwardEventAsync(rawEventJson)` 转发完整事件；未配置/未连接直接返回（无回复）
+  - C @ + 恰好一个合规房间码且只有码和空格（`HasOnlyRoomCodesAndSpaces`）→ 本项目单码查询
+  - D @ + 多个合规房间码且只有码和空格 → 本项目每个码按单码依次查询并回复（`BuildReply(... direct=true, singleCode=cr.Code)`）
+  - E 带合规房间码但还有其他文字 → 不接管，转发完整事件给 AI
+  - 发送给 AI 的是**收到的完整 OneBot 事件 JSON 原文**（单条 WebSocket 文本帧）
 - **入站动作**：AI 发来 `{"action":"...","params":{...},"echo":...}` → `OneBotConnection.FindActive()` 取当前活跃连接（正向/反向均可）→ `InvokeActionAsync` 经 OneBot 发送并等待 echo 响应 → 响应 JSON 的 `echo` 替换为 AI 的 `echo` 后发回 AI；无活跃 OneBot 连接时返回 `{"status":"failed","retcode":503,...}`
 - 日志前缀 `[ai]`
 

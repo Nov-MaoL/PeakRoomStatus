@@ -109,7 +109,11 @@ curl -s http://127.0.0.1:18080/mcp \
 
 在面板「下游 AI（WebSocket 双向）」配置 AI 的 `ws://` / `wss://` 地址与可选 Access Token（`ai.config.json`；`AI_WS_URL` / `AI_ACCESS_TOKEN` 为初始值）。
 
-- **转发条件**：群聊被 @ 且消息里**没有合规房间码**（包括 @ 后无内容或只有空格）时，把**完整 OneBot 事件 JSON 原样**通过 WebSocket 文本帧发给下游 AI；此时程序不再自行扫群缓存/回复。消息带合规房间码时照常查码，不转发。
+- **群 @ 触发规则**（@ 信息默认排除）：
+  - 仅 @ + 空格 / 无内容 → 本项目扫群 24h 缓存多码查询（不转发）
+  - 仅一个合规房间码和空格 → 本项目单码查询（不转发）
+  - 仅多个合规房间码和空格 → 本项目每个码按单码依次回复（不转发）
+  - 有文字但没有合规房间码，或带房间码但还有其他文字 → 不调用本项目功能，把**完整 OneBot 事件 JSON 原样**通过 WebSocket 文本帧发给下游 AI（未配置/未连接则无回复）
 - **AI 回发**：AI 在同一条 WebSocket 上发送 OneBot 11 动作 JSON，例如：
   ```json
   {"action":"send_group_msg","params":{"group_id":123,"message":[{"type":"text","data":{"text":"回复"}}]},"echo":"ai-1"}
