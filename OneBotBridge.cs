@@ -613,8 +613,12 @@ namespace PeakRoomStatus
             {
                 long groupId = GetLong(root, "group_id");
                 if (groupId == 0) return;
-                if (codes.Count > 0) OneBotCodeCache.Cache(isGroup: true, groupId, codes, userId, senderName, messageId);
-                if (!IsAtBot(root, selfId)) return;
+                bool atBot = IsAtBot(root, selfId);
+                bool cacheCodes = codes.Count > 0;
+                // E 类（带合规码但还有其他文字、被 @）不接管、只转发下游 AI：不把其中的码写入群 24h 缓存
+                if (atBot && cacheCodes && !HasOnlyRoomCodesAndSpaces(text)) cacheCodes = false;
+                if (cacheCodes) OneBotCodeCache.Cache(isGroup: true, groupId, codes, userId, senderName, messageId);
+                if (!atBot) return;
                 _ = Task.Run(() => HandleGroupMentionAsync(groupId, userId, senderName, messageId, text, rawEvent));
             }
             else if (messageType == "private")
