@@ -120,7 +120,8 @@ curl -s http://127.0.0.1:18080/mcp \
   - 仅 @ + 空格 / 无内容 → 本项目扫群 24h 缓存多码查询（不转发）
   - 仅一个合规房间码和空格 → 本项目单码查询（不转发）
   - 仅多个合规房间码和空格 → 本项目每个码按单码依次回复（不转发）
-  - 有文字但没有合规房间码，或带房间码但还有其他文字 → 不调用本项目功能，把**完整 OneBot 事件 JSON 原样**通过 WebSocket 文本帧发给下游 AI（未配置/未连接则无回复）
+  - 有文字/非文本内容（图片、视频、语音、表情、文件、合并转发等）但没有合规房间码，或带房间码但还有其他文字/内容 → 不调用本项目功能，把**完整 OneBot 事件 JSON 原样**通过 WebSocket 文本帧发给下游 AI（未配置/未连接则无回复）
+- **数据透传**：转发的是触发事件的完整 OneBot JSON 原文（所有 message 段及 data、raw_message、sender、time、self_id 等全部保留，不裁剪、不下载转存媒体）；不会自动附带历史聊天记录，仅推当前触发事件。AI 若要取历史消息/图片/语音/合并转发，可通过 OneBot 动作（如 `get_msg`、`get_group_msg_history`、`get_image`、`get_record`、`get_forward_msg`，取决于所用 OneBot 实现）经本程序转发并拿到原样响应
 - **AI 回发**：AI 在同一条 WebSocket 上发送 OneBot 11 动作 JSON，例如：
   ```json
   {"action":"send_group_msg","params":{"group_id":123,"message":[{"type":"text","data":{"text":"回复"}}]},"echo":"ai-1"}

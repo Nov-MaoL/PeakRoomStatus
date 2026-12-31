@@ -252,7 +252,9 @@ curl -s http://127.0.0.1:18080/mcp -H 'X-API-Key: <key>' -H 'Content-Type: appli
   - C @ + 恰好一个合规房间码且只有码和空格（`HasOnlyRoomCodesAndSpaces`）→ 本项目单码查询
   - D @ + 多个合规房间码且只有码和空格 → 本项目每个码按单码依次查询并回复（`BuildReply(... direct=true, singleCode=cr.Code)`）
   - E 带合规房间码但还有其他文字 → 不接管，转发完整事件给 AI
-  - 发送给 AI 的是**收到的完整 OneBot 事件 JSON 原文**（单条 WebSocket 文本帧）
+  - 发送给 AI 的是**收到的完整 OneBot 事件 JSON 原文**（`root.GetRawText()`，单条 WebSocket 文本帧，所有 message 段/字段原样保留）
+  - `HasNonTextContent(root)`：message 数组里除 `at`/`text`/`reply` 之外的段（image/video/record/face/file/forward 等）或 CQ 字符串里非 at/reply 的 CQ 码都算“有内容”，会走 B/E 转发；消息纯 @+空格 才算 A
+  - 不会自动附带历史聊天记录；AI 可通过 OneBot 动作（get_msg / get_group_msg_history / get_image / get_record / get_forward_msg 等，需 OneBot 实现支持）经 `InvokeActionAsync` 转发，响应原样返回
 - **入站动作**：AI 发来 `{"action":"...","params":{...},"echo":...}` → `OneBotConnection.FindActive()` 取当前活跃连接（正向/反向均可）→ `InvokeActionAsync` 经 OneBot 发送并等待 echo 响应 → 响应 JSON 的 `echo` 替换为 AI 的 `echo` 后发回 AI；无活跃 OneBot 连接时返回 `{"status":"failed","retcode":503,...}`
 - 日志前缀 `[ai]`
 

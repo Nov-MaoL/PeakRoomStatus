@@ -613,6 +613,7 @@ namespace PeakRoomStatus
             string text = ExtractText(root);
             string senderName = GetSenderName(root, userId);
             string rawEvent = root.GetRawText();
+            bool hasNonText = HasNonTextContent(root);
 
             if (!MarkMessage(messageId)) return;   // 同一条消息重复推送只处理一次
 
@@ -625,18 +626,18 @@ namespace PeakRoomStatus
                 if (groupId == 0) return;
                 bool atBot = IsAtBot(root, selfId);
                 bool cacheCodes = codes.Count > 0;
-                // E 类（带合规码但还有其他文字、被 @）不接管、只转发下游 AI：不把其中的码写入群 24h 缓存
-                if (atBot && cacheCodes && !HasOnlyRoomCodesAndSpaces(text)) cacheCodes = false;
+                // E 类（带合规码但还有其他文字/图片等、被 @）不接管、只转发下游 AI：不把其中的码写入群 24h 缓存
+                if (atBot && cacheCodes && (hasNonText || !HasOnlyRoomCodesAndSpaces(text))) cacheCodes = false;
                 if (cacheCodes) OneBotCodeCache.Cache(isGroup: true, groupId, codes, userId, senderName, messageId);
                 if (!atBot) return;
-                _ = Task.Run(() => HandleGroupMentionAsync(groupId, userId, senderName, messageId, text, rawEvent));
+                _ = Task.Run(() => HandleGroupMentionAsync(groupId, userId, senderName, messageId, text, rawEvent, hasNonText));
             }
             else if (messageType == "private")
             {
-                // 私聊 E 类（有码 + 其他文字）不接管、只转发 AI：不缓存其中的码
-                if (codes.Count > 0 && HasOnlyRoomCodesAndSpaces(text))
+                // 私聊 E 类（有码 + 其他文字/图片等）不接管、只转发 AI：不缓存其中的码
+                if (codes.Count > 0 && !hasNonText && HasOnlyRoomCodesAndSpaces(text))
                     OneBotCodeCache.Cache(isGroup: false, userId, codes, userId, senderName, messageId);
-                _ = Task.Run(() => HandlePrivateAsync(userId, senderName, messageId, text, rawEvent));
+                _ = Task.Run(() => HandlePrivateAsync(userId, senderName, messageId, text, rawEvent, hasNonText));
             }
         }
 
@@ -714,7 +715,7 @@ namespace PeakRoomStatus
 
         // ---------- 群聊 @ 处理 ----------
 
-        private async Task HandleGroupMentionAsync(long groupId, long userId, string senderName, long messageId, string messageText, string rawEventJson)
+        private async Task HandleGroupMentionAsync(long groupId, long userId, string senderName, long messageId, string messageText, string rawEventJson, bool hasNonText)
         {
             await _handleLock.WaitAsync();
             try
@@ -726,24 +727,24 @@ namespace PeakRoomStatus
                     .Select(c => new CodeRef { Code = c, SenderId = userId, SenderName = senderName, MessageId = messageId }).ToList();
                 bool direct = directRefs.Count > 0;
 
-                // 触发规则（@ 信息已由 ExtractText 排除）：
+                // 触发规则（@ 信息已由 ExtractText 排除；图片/视频/语音等非文本段也算内容）：
                 //   A. 仅 @ + 空格/无内容 → 本项目接管，扫群 24h 缓存多码查询
-                //   B. @ + 文字但没有合规房间码 → 不调用本项目功能，完整事件转发下游 AI
+                //   B. @ + 文字/非文本内容但没有合规房间码 → 不调用本项目功能，完整事件转发下游 AI
                 //   C. @ + 恰好一个合规房间码且只有码和空格 → 本项目单码查询
                 //   D. @ + 多个合规房间码且只有码和空格 → 每个码按单码依次回复
-                //   E. 有合规房间码但还有其他文字 → 不接管，完整事件转发下游 AI
+                //   E. 有合规房间码但还有其他文字/非文本内容 → 不接管，完整事件转发下游 AI
                 if (direct)
                 {
-                    if (!HasOnlyRoomCodesAndSpaces(messageText))
+                    if (hasNonText || !HasOnlyRoomCodesAndSpaces(messageText))
                     {
-                        Console.WriteLine("[onebot] 群 @ 含房间码但还有其他文字 → 转发下游 AI");
+                        Console.WriteLine("[onebot] 群 @ 含房间码但还有其他文字/内容 → 转发下游 AI");
                         await AiBridge.TryForwardEventAsync(rawEventJson);
                         return;
                     }
                 }
-                else if (!string.IsNullOrWhiteSpace(messageText))
+                else if (hasNonText || !string.IsNullOrWhiteSpace(messageText))
                 {
-                    Console.WriteLine("[onebot] 群 @ 有文字但无合规房间码 → 转发下游 AI");
+                    Console.WriteLine("[onebot] 群 @ 有文字/内容但无合规房间码 → 转发下游 AI");
                     await AiBridge.TryForwardEventAsync(rawEventJson);
                     return;
                 }
@@ -805,7 +806,7 @@ namespace PeakRoomStatus
 
         // ---------- 私聊处理 ----------
 
-        private async Task HandlePrivateAsync(long userId, string senderName, long messageId, string messageText, string rawEventJson)
+        private async Task HandlePrivateAsync(long userId, string senderName, long messageId, string messageText, string rawEventJson, bool hasNonText)
         {
             await _handleLock.WaitAsync();
             try
@@ -815,22 +816,22 @@ namespace PeakRoomStatus
                     .Select(c => new CodeRef { Code = c, SenderId = userId, SenderName = senderName, MessageId = messageId }).ToList();
                 bool direct = directRefs.Count > 0;
 
-                // 私聊与群 @ 相同规则（无 @ 段）：
-                //   B 有文字但无合规房间码 / E 有码但还有其他文字 → 不调用本项目功能，转发下游 AI
+                // 私聊与群 @ 相同规则（无 @ 段；图片/视频/语音等非文本段也算内容）：
+                //   B 有文字/内容但无合规房间码 / E 有码但还有其他文字/内容 → 不调用本项目功能，转发下游 AI
                 //   空格/无内容 → 本项目扫该用户 24h 缓存多码查询
                 //   仅一个合规码和空格 → 单码查询；仅多个合规码和空格 → 每码按单码依次回复
                 if (direct)
                 {
-                    if (!HasOnlyRoomCodesAndSpaces(messageText))
+                    if (hasNonText || !HasOnlyRoomCodesAndSpaces(messageText))
                     {
-                        Console.WriteLine("[onebot] 私聊含房间码但还有其他文字 → 转发下游 AI");
+                        Console.WriteLine("[onebot] 私聊含房间码但还有其他文字/内容 → 转发下游 AI");
                         await AiBridge.TryForwardEventAsync(rawEventJson);
                         return;
                     }
                 }
-                else if (!string.IsNullOrWhiteSpace(messageText))
+                else if (hasNonText || !string.IsNullOrWhiteSpace(messageText))
                 {
-                    Console.WriteLine("[onebot] 私聊有文字但无合规房间码 → 转发下游 AI");
+                    Console.WriteLine("[onebot] 私聊有文字/内容但无合规房间码 → 转发下游 AI");
                     await AiBridge.TryForwardEventAsync(rawEventJson);
                     return;
                 }
@@ -1302,6 +1303,34 @@ namespace PeakRoomStatus
                 if (!ok) return false;
             }
             return true;
+        }
+
+        /// <summary>消息是否包含非文本内容段（图片/视频/语音/表情/文件/合并转发等；at/text/reply 不算）。</summary>
+        private static bool HasNonTextContent(JsonElement root)
+        {
+            if (!root.TryGetProperty("message", out var msg)) return false;
+            if (msg.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var seg in msg.EnumerateArray())
+                {
+                    string type = GetString(seg, "type");
+                    if (type == "at" || type == "text" || type == "reply") continue;
+                    return true;
+                }
+                return false;
+            }
+            if (msg.ValueKind == JsonValueKind.String)
+            {
+                string s = msg.GetString() ?? "";
+                foreach (Match m in CqCodeRegex.Matches(s))
+                {
+                    string code = m.Value;
+                    if (code.StartsWith("[CQ:at,", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (code.StartsWith("[CQ:reply,", StringComparison.OrdinalIgnoreCase)) continue;
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>文本（@ 信息已被 ExtractText 排除）是否只包含合规房间码和空白字符。</summary>
