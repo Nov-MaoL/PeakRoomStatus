@@ -1,7 +1,11 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -10,72 +14,109 @@ using System.Threading.Tasks;
 namespace PeakRoomStatus
 {
     /// <summary>
-    /// 下游 AI WebSocket 双向桥（本程序作为客户端连接下游 AI 的 ws 地址）：
-    ///   - 出：群聊被 @ 且消息里没有合规房间码（含 @ 后无内容/只有空格）时，把完整 OneBot 事件 JSON 原样转发给 AI
+    /// 下游 AI WebSocket 双向桥：支持正向（本程序连接 AI 的 ws 地址）与反向（AI 连接本程序监听的端口）。
+    ///   - 出：群聊被 @ 且按 A-E 规则需要转发时，把完整 OneBot 事件 JSON 原样转发给所有已连接的下游 AI
     ///   - 入：AI 可发送 OneBot 11 动作 JSON（{"action":"send_group_msg","params":{...},"echo":...}），
     ///         本程序通过当前活跃的 OneBot 连接执行，并把 OneBot 响应（echo 换成 AI 的 echo）返回给 AI
-    /// 配置：数据目录 ai.config.json（url/token；url 为空 = 停用），或环境变量 AI_WS_URL / AI_ACCESS_TOKEN
+    /// 配置：数据目录 ai.config.json：
+    ///   url/token（正向）；reverseEnabled/reversePort（反向，默认 18082）；reverseToken（仅首次启动自动生成并保存，重启不变，可手动重置）
+    /// 环境变量初始值：AI_WS_URL / AI_ACCESS_TOKEN / AI_REVERSE_ENABLED / AI_REVERSE_PORT / AI_REVERSE_TOKEN
     /// </summary>
     internal static class AiBridge
     {
         private static readonly object Gate = new();
-        private static CancellationTokenSource? _cts;
-        private static ClientWebSocket? _ws;
-        private static readonly SemaphoreSlim SendLock = new(1, 1);
+        private static readonly object ConnGate = new();
+        private static CancellationTokenSource? _fwdCts;
+        private static CancellationTokenSource? _revCts;
+        private static ClientWebSocket? _fwdWs;
+        private static TcpListener? _revListener;
+        private static readonly ConcurrentDictionary<AiConn, byte> Connections = new();
         private static volatile string _url = "";
         private static volatile string _token = "";
-        private static volatile bool _connected;
+        private static volatile bool _reverseEnabled;
+        private static volatile int _reversePort = 18082;
+        private static volatile string _reverseToken = "";
+        private static volatile bool _fwdConnected;
+        private static volatile bool _revConnected;
         private static volatile string _lastError = "";
 
-        public static bool IsConnected => _connected;
+        private sealed class AiConn
+        {
+            public WebSocket Ws = null!;
+            public bool IsForward;
+            public readonly SemaphoreSlim SendLock = new(1, 1);
+        }
 
         public static void StartIfConfigured()
         {
             lock (Gate)
             {
-                LoadConfig(out string url, out string token);
-                _url = url;
-                _token = token;
-                RestartLocked();
+                var cfg = LoadConfig();
+                // 反向 Token 仅首次（配置里还没有时）自动生成并保存；之后重启沿用旧 Token，只有手动重置才换新
+                if (string.IsNullOrEmpty(cfg.ReverseToken))
+                {
+                    cfg.ReverseToken = GenerateToken();
+                    SaveConfig(cfg);
+                }
+                ApplyLocked(cfg, announce: false);
             }
-            if (_url.Length > 0) Console.WriteLine("[ai] 下游 AI WebSocket 已配置: " + _url);
         }
 
-        public static void UpdateConfig(string url, string? token, bool clearToken = false)
+        public static void UpdateConfig(string url, string? token, bool clearToken = false,
+            bool? reverseEnabled = null, int? reversePort = null)
         {
             url = (url ?? "").Trim();
             lock (Gate)
             {
-                LoadConfig(out _, out string oldToken);
-                string newToken = clearToken ? "" : (string.IsNullOrWhiteSpace(token) ? oldToken : token!.Trim());
-                SaveConfig(url, newToken);
-                _url = url;
-                _token = newToken;
-                RestartLocked();
+                var cfg = LoadConfig();
+                cfg.Url = url;
+                cfg.Token = clearToken ? "" : (string.IsNullOrWhiteSpace(token) ? _token : token!.Trim());
+                if (reverseEnabled.HasValue) cfg.ReverseEnabled = reverseEnabled.Value;
+                if (reversePort.HasValue) cfg.ReversePort = reversePort.Value;
+                if (string.IsNullOrEmpty(cfg.ReverseToken)) cfg.ReverseToken = GenerateToken();
+                SaveConfig(cfg);
+                ApplyLocked(cfg, announce: true);
             }
         }
 
-        public static object GetState() => new Dictionary<string, object?>
+        public static string ResetReverseToken()
         {
-            ["url"] = _url,
-            ["hasToken"] = _token.Length > 0,
-            ["configured"] = _url.Length > 0,
-            ["connected"] = _connected,
-            ["error"] = _lastError
-        };
+            lock (Gate)
+            {
+                var cfg = LoadConfig();
+                cfg.ReverseToken = GenerateToken();
+                SaveConfig(cfg);
+                ApplyLocked(cfg, announce: false);
+                Console.WriteLine("[ai] 反向 Token 已重置");
+                return cfg.ReverseToken;
+            }
+        }
 
-        private static void RestartLocked()
+        public static object GetState()
         {
-            try { _cts?.Cancel(); } catch { }
-            try { _ws?.Abort(); } catch { }
-            _cts = new CancellationTokenSource();
-            _connected = false;
-            _lastError = "";
-            if (_url.Length == 0) return;
-            var ct = _cts.Token;
-            string url = _url, token = _token;
-            Console.WriteLine("[ai] 正在连接下游 AI: " + url);
-            _ = Task.Run(() => RunLoopAsync(url, token, ct));
+            bool any = Connections.Count > 0;
+            return new Dictionary<string, object?>
+            {
+                ["url"] = _url,
+                ["hasToken"] = _token.Length > 0,
+                ["forwardConnected"] = _fwdConnected,
+                ["reverseEnabled"] = _reverseEnabled,
+                ["reversePort"] = _reversePort,
+                ["reverseToken"] = _reverseToken,
+                ["reverseConnected"] = _revConnected,
+                ["configured"] = _url.Length > 0 || _reverseEnabled,
+                ["connected"] = any,
+                ["error"] = _lastError
+            };
+        }
+
+        private sealed class Config
+        {
+            public string Url = "";
+            public string Token = "";
+            public bool ReverseEnabled;
+            public int ReversePort = 18082;
+            public string ReverseToken = "";
         }
 
         private static string ConfigFile
@@ -93,10 +134,16 @@ namespace PeakRoomStatus
             }
         }
 
-        private static void LoadConfig(out string url, out string token)
+        private static Config LoadConfig()
         {
-            url = (Environment.GetEnvironmentVariable("AI_WS_URL") ?? "").Trim();
-            token = (Environment.GetEnvironmentVariable("AI_ACCESS_TOKEN") ?? "").Trim();
+            var cfg = new Config
+            {
+                Url = (Environment.GetEnvironmentVariable("AI_WS_URL") ?? "").Trim(),
+                Token = (Environment.GetEnvironmentVariable("AI_ACCESS_TOKEN") ?? "").Trim(),
+                ReverseEnabled = (Environment.GetEnvironmentVariable("AI_REVERSE_ENABLED") ?? "").Trim() == "1",
+                ReversePort = int.TryParse((Environment.GetEnvironmentVariable("AI_REVERSE_PORT") ?? "").Trim(), out int ep) && ep > 0 && ep <= 65535 ? ep : 18082,
+                ReverseToken = (Environment.GetEnvironmentVariable("AI_REVERSE_TOKEN") ?? "").Trim()
+            };
             try
             {
                 string path = ConfigFile;
@@ -104,21 +151,35 @@ namespace PeakRoomStatus
                 {
                     using var doc = JsonDocument.Parse(File.ReadAllText(path));
                     var root = doc.RootElement;
-                    if (root.TryGetProperty("url", out var ue) && ue.ValueKind == JsonValueKind.String) url = (ue.GetString() ?? "").Trim();
-                    if (root.TryGetProperty("token", out var te) && te.ValueKind == JsonValueKind.String) token = (te.GetString() ?? "").Trim();
+                    if (root.TryGetProperty("url", out var ue) && ue.ValueKind == JsonValueKind.String) cfg.Url = (ue.GetString() ?? "").Trim();
+                    if (root.TryGetProperty("token", out var te) && te.ValueKind == JsonValueKind.String) cfg.Token = (te.GetString() ?? "").Trim();
+                    if (root.TryGetProperty("reverseEnabled", out var re) && (re.ValueKind == JsonValueKind.True || re.ValueKind == JsonValueKind.False))
+                        cfg.ReverseEnabled = re.GetBoolean();
+                    if (root.TryGetProperty("reversePort", out var rp) && rp.ValueKind == JsonValueKind.Number && rp.TryGetInt32(out int port) && port > 0 && port <= 65535)
+                        cfg.ReversePort = port;
+                    if (root.TryGetProperty("reverseToken", out var rt) && rt.ValueKind == JsonValueKind.String)
+                        cfg.ReverseToken = (rt.GetString() ?? "").Trim();
                 }
             }
             catch (Exception ex) { Console.WriteLine("[ai] 读取配置失败: " + ex.Message); }
+            return cfg;
         }
 
-        private static void SaveConfig(string url, string token)
+        private static void SaveConfig(Config cfg)
         {
             try
             {
                 string path = ConfigFile;
                 string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                var d = new Dictionary<string, string> { ["url"] = url, ["token"] = token };
+                var d = new Dictionary<string, object?>
+                {
+                    ["url"] = cfg.Url,
+                    ["token"] = cfg.Token,
+                    ["reverseEnabled"] = cfg.ReverseEnabled,
+                    ["reversePort"] = cfg.ReversePort,
+                    ["reverseToken"] = cfg.ReverseToken
+                };
                 File.WriteAllText(path, JsonSerializer.Serialize(d, new JsonSerializerOptions { WriteIndented = true }));
                 if (!OperatingSystem.IsWindows())
                     File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
@@ -127,11 +188,59 @@ namespace PeakRoomStatus
             catch (Exception ex) { Console.WriteLine("[ai] 写入配置失败: " + ex.Message); }
         }
 
-        private static async Task RunLoopAsync(string url, string token, CancellationToken ct)
+        private static string GenerateToken()
+            => Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+
+        private static void ApplyLocked(Config cfg, bool announce)
+        {
+            try { _fwdCts?.Cancel(); } catch { }
+            try { _revCts?.Cancel(); } catch { }
+            try { _revListener?.Stop(); } catch { }
+            try { _fwdWs?.Abort(); } catch { }
+            CloseAllConnections();
+            _fwdCts = new CancellationTokenSource();
+            _revCts = new CancellationTokenSource();
+            _url = cfg.Url;
+            _token = cfg.Token;
+            _reverseEnabled = cfg.ReverseEnabled;
+            _reversePort = cfg.ReversePort;
+            _reverseToken = cfg.ReverseToken;
+            _fwdConnected = false;
+            _revConnected = false;
+            _lastError = "";
+            if (_url.Length > 0)
+            {
+                if (announce) Console.WriteLine("[ai] 正向 WS 已启用: " + _url);
+                var ct = _fwdCts.Token;
+                string url = _url, token = _token;
+                _ = Task.Run(() => ForwardLoopAsync(url, token, ct));
+            }
+            if (_reverseEnabled)
+            {
+                Console.WriteLine("[ai] 反向 WS 已启用: ws://0.0.0.0:" + _reversePort + "/");
+                var ct = _revCts.Token;
+                _ = Task.Run(() => ReverseLoopAsync(_reversePort, _reverseToken, ct));
+            }
+        }
+
+        private static void CloseAllConnections()
+        {
+            foreach (var c in Connections.Keys)
+            {
+                Connections.TryRemove(c, out _);
+                try { c.Ws.Abort(); } catch { }
+                try { c.Ws.Dispose(); } catch { }
+            }
+        }
+
+        // ---------- 正向 WS 客户端 ----------
+
+        private static async Task ForwardLoopAsync(string url, string token, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
                 ClientWebSocket? ws = null;
+                AiConn? conn = null;
                 try
                 {
                     ws = new ClientWebSocket();
@@ -139,22 +248,39 @@ namespace PeakRoomStatus
                     using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     connectCts.CancelAfter(TimeSpan.FromSeconds(15));
                     await ws.ConnectAsync(new Uri(url), connectCts.Token);
-                    lock (Gate) _ws = ws;
-                    _connected = true;
+                    conn = new AiConn { Ws = ws, IsForward = true };
+                    lock (ConnGate)
+                    {
+                        if (ct.IsCancellationRequested) { try { ws.Abort(); } catch { } break; }
+                        _fwdWs = ws;
+                        Connections[conn] = 0;
+                        _fwdConnected = true;
+                    }
                     _lastError = "";
-                    Console.WriteLine("[ai] 已连接下游 AI WebSocket");
+                    Console.WriteLine("[ai] 正向 WS 已连接下游 AI");
                     using var reg = ct.Register(() => { try { ws.Abort(); } catch { } });
                     await ReceiveLoopAsync(ws, ct);
                 }
                 catch (Exception ex)
                 {
-                    _lastError = ex.Message;
-                    if (!ct.IsCancellationRequested) Console.WriteLine("[ai] 连接/接收异常: " + ex.Message);
+                    if (!ct.IsCancellationRequested)
+                    {
+                        _lastError = ex.Message;
+                        Console.WriteLine("[ai] 正向连接/接收异常: " + ex.Message);
+                    }
                 }
                 finally
                 {
-                    _connected = false;
-                    lock (Gate) { if (ReferenceEquals(_ws, ws)) _ws = null; }
+                    if (conn != null)
+                    {
+                        Connections.TryRemove(conn, out _);
+                        try { conn.SendLock.Dispose(); } catch { }
+                    }
+                    lock (ConnGate)
+                    {
+                        if (ReferenceEquals(_fwdWs, ws)) _fwdWs = null;
+                        _fwdConnected = false;
+                    }
                     try { ws?.Dispose(); } catch { }
                 }
                 if (ct.IsCancellationRequested) break;
@@ -162,7 +288,213 @@ namespace PeakRoomStatus
             }
         }
 
-        private static async Task ReceiveLoopAsync(ClientWebSocket ws, CancellationToken ct)
+        // ---------- 反向 WS 服务端 ----------
+
+        private static async Task ReverseLoopAsync(int port, string token, CancellationToken ct)
+        {
+            TcpListener? listener = null;
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, port);
+                listener.Start();
+                lock (ConnGate) _revListener = listener;
+                Console.WriteLine("[ai] 反向 WS 监听中: ws://0.0.0.0:" + port + "/");
+                while (!ct.IsCancellationRequested)
+                {
+                    TcpClient client;
+                    try { client = await listener.AcceptTcpClientAsync(); }
+                    catch (Exception ex)
+                    {
+                        if (ct.IsCancellationRequested) break;
+                        _lastError = "反向 WS 接受连接失败: " + ex.Message;
+                        try { await Task.Delay(500, ct); } catch { break; }
+                        continue;
+                    }
+                    _ = Task.Run(() => HandleReverseClientAsync(client, token, ct));
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!ct.IsCancellationRequested)
+                {
+                    _lastError = $"反向 WS 启动失败(端口 {port}): {ex.Message}";
+                    Console.WriteLine("[ai] " + _lastError);
+                }
+            }
+            finally
+            {
+                try { listener?.Stop(); } catch { }
+                lock (ConnGate) { if (ReferenceEquals(_revListener, listener)) _revListener = null; }
+            }
+        }
+
+        private static string? ExtractAccessToken(string? authorization, string requestLine)
+        {
+            if (!string.IsNullOrEmpty(authorization))
+            {
+                string a = authorization.Trim();
+                if (a.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return a.Substring(7).Trim();
+                if (a.StartsWith("Token ", StringComparison.OrdinalIgnoreCase)) return a.Substring(6).Trim();
+            }
+            int q = requestLine.IndexOf('?');
+            if (q >= 0)
+            {
+                string query = requestLine.Substring(q + 1);
+                int sp = query.IndexOf(' ');
+                if (sp >= 0) query = query.Substring(0, sp);
+                foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int eq = part.IndexOf('=');
+                    if (eq <= 0) continue;
+                    if (!part.Substring(0, eq).Equals("access_token", StringComparison.OrdinalIgnoreCase)) continue;
+                    return WebUtility.UrlDecode(part.Substring(eq + 1)) ?? "";
+                }
+            }
+            return null;
+        }
+
+        private static async Task WriteHttpResponse(Stream stream, string statusLine)
+        {
+            byte[] resp = Encoding.ASCII.GetBytes($"HTTP/1.1 {statusLine}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            try { await stream.WriteAsync(resp); await stream.FlushAsync(); } catch { }
+        }
+
+        private static async Task HandleReverseClientAsync(TcpClient client, string expectedToken, CancellationToken ct)
+        {
+            try
+            {
+                using var clientScope = client;
+                client.NoDelay = true;
+                NetworkStream stream = client.GetStream();
+                var ms = new MemoryStream();
+                var buf = new byte[4096];
+                int headerEnd = -1;
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+                while (ms.Length < 16384)
+                {
+                    int n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), timeoutCts.Token);
+                    if (n <= 0) return;
+                    ms.Write(buf, 0, n);
+                    var cur = Encoding.ASCII.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+                    headerEnd = cur.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    if (headerEnd >= 0) break;
+                }
+                if (headerEnd < 0) return;
+                byte[] raw = ms.ToArray();
+                string head = Encoding.ASCII.GetString(raw, 0, headerEnd);
+                string[] lines = head.Split("\r\n");
+                string requestLine = lines.Length > 0 ? lines[0] : "";
+                if (!requestLine.StartsWith("GET ", StringComparison.OrdinalIgnoreCase)) { await WriteHttpResponse(stream, "400 Bad Request"); return; }
+                var hdrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    int c = lines[i].IndexOf(':');
+                    if (c > 0) hdrs[lines[i].Substring(0, c).Trim()] = lines[i].Substring(c + 1).Trim();
+                }
+                if (!hdrs.TryGetValue("Sec-WebSocket-Key", out var key) || string.IsNullOrEmpty(key))
+                {
+                    await WriteHttpResponse(stream, "400 Bad Request");
+                    return;
+                }
+                hdrs.TryGetValue("Authorization", out var auth);
+                string? provided = ExtractAccessToken(auth, requestLine);
+                if (expectedToken.Length > 0)
+                {
+                    byte[] a = Encoding.UTF8.GetBytes(provided ?? "");
+                    byte[] b = Encoding.UTF8.GetBytes(expectedToken);
+                    if (a.Length != b.Length || !CryptographicOperations.FixedTimeEquals(a, b))
+                    {
+                        Console.WriteLine("[ai] 反向 WS 拒绝：token 不匹配");
+                        await WriteHttpResponse(stream, "401 Unauthorized");
+                        return;
+                    }
+                }
+                string accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+                string resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n";
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(resp), timeoutCts.Token);
+                await stream.FlushAsync(timeoutCts.Token);
+
+                Stream wsStream = stream;
+                int extraStart = headerEnd + 4;
+                if (extraStart < raw.Length)
+                    wsStream = new PrefixStream(raw.AsSpan(extraStart).ToArray(), stream);
+                using var ws = WebSocket.CreateFromStream(wsStream, new WebSocketCreationOptions { IsServer = true });
+                var conn = new AiConn { Ws = ws, IsForward = false };
+                lock (ConnGate)
+                {
+                    if (ct.IsCancellationRequested) return;
+                    Connections[conn] = 0;
+                    _revConnected = true;
+                }
+                _lastError = "";
+                Console.WriteLine("[ai] 反向 WS 已连接下游 AI");
+                using var reg = ct.Register(() => { try { ws.Abort(); } catch { } });
+                try { await ReceiveLoopAsync(ws, ct); }
+                finally
+                {
+                    Connections.TryRemove(conn, out _);
+                    lock (ConnGate) { _revConnected = false; }
+                    try { conn.SendLock.Dispose(); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!ct.IsCancellationRequested)
+                    Console.WriteLine("[ai] 反向连接处理异常: " + ex.Message);
+            }
+        }
+
+        /// <summary>把握手时多读的字节放在最前面，再转发给底层流。</summary>
+        private sealed class PrefixStream : Stream
+        {
+            private readonly byte[] _prefix;
+            private int _pos;
+            private readonly Stream _inner;
+            public PrefixStream(byte[] prefix, Stream inner) { _prefix = prefix; _inner = inner; }
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() => _inner.Flush();
+            public override Task FlushAsync(CancellationToken ct) => _inner.FlushAsync(ct);
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (_pos < _prefix.Length)
+                {
+                    int n = Math.Min(count, _prefix.Length - _pos);
+                    Array.Copy(_prefix, _pos, buffer, offset, n);
+                    _pos += n;
+                    return n;
+                }
+                return _inner.Read(buffer, offset, count);
+            }
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+            {
+                if (_pos < _prefix.Length)
+                {
+                    int n = Math.Min(buffer.Length, _prefix.Length - _pos);
+                    _prefix.AsMemory(_pos, n).CopyTo(buffer);
+                    _pos += n;
+                    return n;
+                }
+                return await _inner.ReadAsync(buffer, ct);
+            }
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+                => ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
+            public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) => _inner.WriteAsync(buffer, ct);
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) => _inner.WriteAsync(buffer, offset, count, ct);
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            protected override void Dispose(bool disposing) { if (disposing) { try { _inner.Dispose(); } catch { } } base.Dispose(disposing); }
+            public override async ValueTask DisposeAsync() { try { await _inner.DisposeAsync(); } catch { } await base.DisposeAsync(); }
+        }
+
+        // ---------- 收发 ----------
+
+        private static async Task ReceiveLoopAsync(WebSocket ws, CancellationToken ct)
         {
             var buffer = new byte[64 * 1024];
             var ms = new MemoryStream();
@@ -186,40 +518,28 @@ namespace PeakRoomStatus
             }
         }
 
-        /// <summary>转发完整 OneBot 事件到下游 AI；成功返回 true（未配置/未连接/发送失败返回 false，让调用方走原逻辑）。</summary>
+        /// <summary>把完整 OneBot 事件转发给所有已连接的下游 AI；无连接/全部失败返回 false。</summary>
         public static async Task<bool> TryForwardEventAsync(string rawOneBotEventJson)
         {
-            if (_url.Length == 0) return false;
-            if (!_connected)
+            var conns = Connections.Keys;
+            if (conns.Count == 0) return false;
+            bool any = false;
+            foreach (var c in conns)
             {
-                Console.WriteLine("[ai] 下游 AI 未连接，跳过转发");
-                return false;
+                try { await SendTextAsync(c, rawOneBotEventJson); any = true; }
+                catch (Exception ex) { _lastError = ex.Message; Console.WriteLine("[ai] 转发事件失败: " + ex.Message); }
             }
-            try
-            {
-                await SendTextAsync(rawOneBotEventJson);
-                Console.WriteLine("[ai] 已转发 OneBot 事件到下游 AI");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _lastError = ex.Message;
-                Console.WriteLine("[ai] 转发事件失败: " + ex.Message);
-                return false;
-            }
+            if (any) Console.WriteLine("[ai] 已转发 OneBot 事件到下游 AI");
+            return any;
         }
 
-        private static async Task SendTextAsync(string text)
+        private static async Task SendTextAsync(AiConn conn, string text)
         {
-            var ws = _ws;
-            if (ws == null || ws.State != WebSocketState.Open) throw new Exception("WebSocket 未连接");
+            if (conn.Ws.State != WebSocketState.Open) throw new Exception("WebSocket 未连接");
             byte[] bytes = Encoding.UTF8.GetBytes(text);
-            await SendLock.WaitAsync();
-            try
-            {
-                await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
-            }
-            finally { SendLock.Release(); }
+            await conn.SendLock.WaitAsync();
+            try { await conn.Ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None); }
+            finally { conn.SendLock.Release(); }
         }
 
         private static async Task HandleInboundAsync(string text)
@@ -246,7 +566,7 @@ namespace PeakRoomStatus
                         ["data"] = null,
                         ["echo"] = aiEcho
                     });
-                    await SendTextAsync(err);
+                    await BroadcastAsync(err);
                     return;
                 }
 
@@ -258,11 +578,19 @@ namespace PeakRoomStatus
                     outObj[prop.Name] = prop.Value.Clone();
                 }
                 outObj["echo"] = aiEcho;
-                await SendTextAsync(JsonSerializer.Serialize(outObj));
+                await BroadcastAsync(JsonSerializer.Serialize(outObj));
             }
             catch (Exception ex)
             {
                 Console.WriteLine("[ai] 处理入站消息失败: " + ex.Message);
+            }
+        }
+
+        private static async Task BroadcastAsync(string text)
+        {
+            foreach (var c in Connections.Keys)
+            {
+                try { await SendTextAsync(c, text); } catch { }
             }
         }
     }

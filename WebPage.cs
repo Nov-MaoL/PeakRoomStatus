@@ -227,14 +227,23 @@ namespace PeakRoomStatus
       <h2>下游 AI（WebSocket 双向）</h2>
       <form id="aiForm">
         <div class="grid2">
-          <label>下游 AI WebSocket 地址（可选）<input name="url" placeholder="ws://127.0.0.1:8080/ws" autocomplete="off"></label>
-          <label>Access Token（可选）<input name="token" type="password" autocomplete="off" placeholder="未设置"></label>
+          <label>正向 WebSocket 地址（可选，本程序连接 AI）<input name="url" placeholder="ws://127.0.0.1:8080/ws" autocomplete="off"></label>
+          <label>正向 Access Token（可选）<input name="token" type="password" autocomplete="off" placeholder="未设置"></label>
         </div>
-        <label class="check"><input type="checkbox" name="clear_token" value="1"> 清空 Access Token</label>
-        <button type="submit" id="aiBtn" class="primary">保存并重连</button>
+        <label class="check"><input type="checkbox" name="clear_token" value="1"> 清空正向 Access Token</label>
+        <div class="grid2" style="margin-top:8px">
+          <label class="check" style="margin-bottom:10px"><input type="checkbox" id="aiReverseEnabled" value="1"> 启用反向 WebSocket（下游 AI 主动连接本服务）</label>
+          <label>反向 WebSocket 端口<input name="reversePort" type="number" min="1" max="65535" value="18082"></label>
+        </div>
+        <label>反向 WS Token（首次启动自动生成，重启保持不变；可手动重置）<input id="aiReverseToken" readonly spellcheck="false" style="font-family:ui-monospace,Consolas,monospace" autocomplete="off"></label>
+        <div class="inline-form" style="margin-top:8px">
+          <button type="button" id="copyAiTokenBtn" class="ghost">复制反向 Token</button>
+          <button type="button" id="resetAiTokenBtn" class="ghost">重置反向 Token</button>
+        </div>
+        <button type="submit" id="aiBtn" class="primary" style="margin-top:10px">保存并重连</button>
       </form>
       <p id="aiStatus" class="muted"></p>
-      <p class="muted">群 @ 触发规则（@ 信息默认排除）：<b>仅 @ + 空格/无内容</b> → 本项目扫群 24h 缓存多码查询；<b>仅一个合规房间码和空格</b> → 本项目单码查询；<b>仅多个合规房间码和空格</b> → 每个码按单码依次回复；<b>有文字但无合规房间码</b> 或 <b>有房间码但还有其他文字</b> → 不调用本项目功能，把完整 OneBot 事件 JSON 原样转发给下游 AI（若 AI 未配置/未连接则无回复）。AI 可通过同一连接发送 OneBot 动作 JSON（如 <code>{"action":"send_group_msg","params":{...},"echo":"..."}</code>），本程序经当前 OneBot 连接执行并把响应（echo 换成 AI 的 echo）返回给 AI。留空地址并保存 = 停用。</p>
+      <p class="muted">正向和反向可同时开启；反向：下游 AI 连接 <code>ws://&lt;主机&gt;:&lt;反向端口&gt;/</code>，请求头加 <code>Authorization: Bearer &lt;反向Token&gt;</code>（或 URL 带 <code>?access_token=&lt;反向Token&gt;</code>）。反向 Token 仅首次启动自动生成并保存，重启保持不变，可手动重置。群 @ 触发规则（@ 信息默认排除）：<b>仅 @ + 空格/无内容</b> → 本项目扫群 24h 缓存多码查询；<b>仅一个合规房间码和空格</b> → 本项目单码查询；<b>仅多个合规房间码和空格</b> → 每个码按单码依次回复；<b>有文字但无合规房间码</b> 或 <b>有房间码但还有其他文字</b> → 不调用本项目功能，把完整 OneBot 事件 JSON 原样转发给下游 AI（未连接则无回复）。AI 可通过同一连接发送 OneBot 动作 JSON（如 <code>{"action":"send_group_msg","params":{...},"echo":"..."}</code>），本程序经当前 OneBot 连接执行并把响应（echo 换成 AI 的 echo）返回给 AI。正向地址留空且不启用反向 = 停用。</p>
     </section>
 
     <div class="grid-cards">
@@ -928,19 +937,43 @@ function applyAiState(j, saved) {
   $('aiForm').url.value = j.url || '';
   $('aiForm').token.value = '';
   $('aiForm').token.placeholder = j.hasToken ? '已设置（留空保持不变）' : '未设置';
-  const base = (j.url ? (j.connected ? '已连接' : (saved ? '已保存，连接中…' : '已配置，未连接')) : '未配置（已停用）');
-  $('aiStatus').textContent = base + ' · Token：' + (j.hasToken ? '已设置' : '未设置') + (j.error ? ' · ' + j.error : '');
+  $('aiForm').reversePort.value = j.reversePort || 18082;
+  $('aiReverseEnabled').checked = !!j.reverseEnabled;
+  $('aiReverseToken').value = j.reverseToken || '';
+  const parts = [];
+  if (j.url) parts.push(j.forwardConnected ? '正向已连接' : (saved ? '正向已保存，连接中…' : '正向已配置，未连接'));
+  if (j.reverseEnabled) parts.push('反向' + (j.reverseConnected ? '已连接' : '监听中，端口 ' + j.reversePort));
+  if (!parts.length) parts.push('未配置（已停用）');
+  $('aiStatus').textContent = parts.join(' · ') + ' · 正向Token：' + (j.hasToken ? '已设置' : '未设置') + (j.error ? ' · ' + j.error : '');
 }
 $('aiForm').addEventListener('submit', async ev => {
   ev.preventDefault();
   const f = new FormData(ev.target);
   try {
-    const r = await postEnc('/api/ai', { url: f.get('url') || '', token: f.get('token') || '', clear_token: f.get('clear_token') || '' });
+    const r = await postEnc('/api/ai', {
+      url: f.get('url') || '', token: f.get('token') || '', clear_token: f.get('clear_token') || '',
+      reverseEnabled: $('aiReverseEnabled').checked ? '1' : '0', reversePort: f.get('reversePort') || '18082'
+    });
     if (r.error) { $('aiStatus').textContent = r.error; return; }
     aiLoaded = true;
     applyAiState(r, true);
     $('aiForm').clear_token.checked = false;
   } catch (e) { $('aiStatus').textContent = '保存失败: ' + e.message; }
+});
+$('copyAiTokenBtn').addEventListener('click', async () => {
+  const t = $('aiReverseToken').value || '';
+  if (!t) return;
+  try { await navigator.clipboard.writeText(t); $('aiStatus').textContent = '反向 Token 已复制'; }
+  catch (e) { $('aiReverseToken').select(); try { document.execCommand('copy'); $('aiStatus').textContent = '反向 Token 已复制'; } catch (e2) { $('aiStatus').textContent = '复制失败，请手动复制'; } }
+});
+$('resetAiTokenBtn').addEventListener('click', async () => {
+  if (!confirm('确定重置下游 AI 反向 Token？重置后旧 Token 立即失效，AI 端需要更新。')) return;
+  try {
+    const r = await post('/api/ai/reset_token', {});
+    if (r.error) { $('aiStatus').textContent = r.error; return; }
+    applyAiState(r, false);
+    $('aiStatus').textContent = '反向 Token 已重置 · ' + (r.reverseEnabled ? '反向监听中' : '反向未启用（启用并保存后生效）');
+  } catch (e) { $('aiStatus').textContent = '重置失败: ' + e.message; }
 });
 $('resetReverseTokenBtn').addEventListener('click', async () => {
   if (!confirm('确定重置反向 Token？重置后旧 Token 立即失效，OneBot 端需要更新。')) return;

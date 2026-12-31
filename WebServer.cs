@@ -272,6 +272,11 @@ namespace PeakRoomStatus
                 {
                     await HandleAiAsync(ctx);
                 }
+                else if (path == "/api/ai/reset_token" && req.HttpMethod == "POST")
+                {
+                    AiBridge.ResetReverseToken();
+                    await WriteJsonAsync(ctx, AiBridge.GetState());
+                }
                 else if (path == "/api/mcp" && (req.HttpMethod == "GET" || req.HttpMethod == "POST"))
                 {
                     await HandleMcpConfigAsync(ctx);
@@ -960,6 +965,12 @@ namespace PeakRoomStatus
                 await WriteJsonAsync(ctx, new { error = derr });
                 return;
             }
+            if (!TryField(form, "reverseEnabled", out string revEn, out derr) ||
+                !TryField(form, "reversePort", out string revPortRaw, out derr))
+            {
+                await WriteJsonAsync(ctx, new { error = derr });
+                return;
+            }
             url = url.Trim();
             token = token.Trim();
             clear = clear.Trim();
@@ -974,8 +985,21 @@ namespace PeakRoomStatus
                     return;
                 }
             }
+            bool? reverseEnabled = null;
+            if (!string.IsNullOrWhiteSpace(revEn))
+                reverseEnabled = revEn.Trim() == "1" || revEn.Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+            int? reversePort = null;
+            if (!string.IsNullOrWhiteSpace(revPortRaw))
+            {
+                if (!int.TryParse(revPortRaw.Trim(), out int port) || port < 1 || port > 65535)
+                {
+                    await WriteJsonAsync(ctx, new { error = "反向 WS 端口应为 1~65535" });
+                    return;
+                }
+                reversePort = port;
+            }
 
-            AiBridge.UpdateConfig(url, token, clearToken);
+            AiBridge.UpdateConfig(url, token, clearToken, reverseEnabled, reversePort);
             await WriteJsonAsync(ctx, AiBridge.GetState());
         }
 

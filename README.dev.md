@@ -114,7 +114,9 @@ docker exec rc-web dotnet PeakRoomStatus.dll --create P9TEST99 20
 | `ROOMCHECK_WEBCRYPTO_KEY_FILE` | RSA 私钥文件，默认同目录 `webcrypto_key.pem` |
 | `ROOMCHECK_LIBS_DIR` | 官方游戏 DLL 的运行期目录，默认数据目录 `libs/` |
 | `DEPOTDOWNLOADER` | 已有 DepotDownloader 可执行文件路径（不设则自动下载到数据目录 `tools/DepotDownloader-3.4.0/`） |
-| `AI_WS_URL` / `AI_ACCESS_TOKEN` | 下游 AI WebSocket 地址 / Access Token 初始值（面板配置写 `ai.config.json`，优先于环境变量） |
+| `AI_WS_URL` / `AI_ACCESS_TOKEN` | 下游 AI 正向 WebSocket 地址 / Access Token 初始值（面板配置写 `ai.config.json`） |
+| `AI_REVERSE_ENABLED` / `AI_REVERSE_PORT` | 下游 AI 反向 WebSocket 开关 / 端口初始值（默认 18082） |
+| `AI_REVERSE_TOKEN` | 下游 AI 反向 Token 初始值（已有值沿用，为空才自动生成） |
 | `AI_CONFIG_FILE` | 下游 AI 配置文件路径，默认数据目录 `ai.config.json` |
 | `ONEBOT_REVERSE_ENABLED` / `ONEBOT_REVERSE_PORT` | 反向 WebSocket 开关/端口默认值（也可面板配置，默认端口 18081） |
 | `ONEBOT_REVERSE_TOKEN` | 反向 Token 初始值（配置里已有 Token 时以配置为准；首次无值才自动生成） |
@@ -241,8 +243,9 @@ curl -s http://127.0.0.1:18080/mcp -H 'X-API-Key: <key>' -H 'Content-Type: appli
 
 ## 下游 AI WebSocket 双向桥（`AiBridge.cs`）
 
-- 配置：数据目录 `ai.config.json`（`url` 为空=停用；`token` 可选，连接时带 `Authorization: Bearer`），或环境变量 `AI_WS_URL` / `AI_ACCESS_TOKEN`；面板「下游 AI（WebSocket 双向）」可改（`GET/POST /api/ai`，管理员）
-- 本程序作为 WebSocket **客户端**连接下游 AI，自动重连（3 秒）
+- 配置：数据目录 `ai.config.json`：`url`/`token`（正向，url 为空=不连）、`reverseEnabled`/`reversePort`（反向，默认 18082）、`reverseToken`（反向 Token，首次启动为空时自动生成 48 位 hex 并保存；重启沿用；`POST /api/ai/reset_token` 或面板按钮重置，逻辑同 OneBot 反向 Token/API Key/RSA 密钥）；环境变量 `AI_WS_URL` / `AI_ACCESS_TOKEN` / `AI_REVERSE_ENABLED` / `AI_REVERSE_PORT` / `AI_REVERSE_TOKEN` 仅作初始值；面板「下游 AI（WebSocket 双向）」可改（`GET/POST /api/ai`，管理员）
+- 正向：本程序作为 **ClientWebSocket 客户端**连接 AI，自动重连（3 秒）；反向：本程序用 `TcpListener + WebSocket.CreateFromStream(IsServer=true)` 监听，握手校验 `Authorization: Bearer <reverseToken>` 或 `?access_token=<reverseToken>`（失败 401）
+- 事件广播给所有已连接的下游 AI（正向 + 反向）；AI 入站动作响应也广播；无任何连接时 `TryForwardEventAsync` 返回 false
 - **群 @ 触发规则**（`messageText` 为 `ExtractText` 结果，@ 段已排除）：
   - A 仅 @ + 空格/无内容 → 本项目 `SnapshotCodes(group)` 扫群 24h 缓存多码查询
   - B @ + 文字但没有合规房间码 → 不调用本项目功能，`AiBridge.TryForwardEventAsync(rawEventJson)` 转发完整事件；未配置/未连接直接返回（无回复）

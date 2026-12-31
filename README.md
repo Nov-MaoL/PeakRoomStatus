@@ -66,7 +66,9 @@ docker run -d --name rc-web --restart unless-stopped --network host \
 | `ONEBOT_REVERSE_ENABLED` / `ONEBOT_REVERSE_PORT` | OneBot 11 反向 WebSocket 开关与端口（默认 18081；也可在面板配置） |
 | `ROOMCHECK_LIBS_DIR` | 官方 DLL 存放目录，默认数据目录下 `libs/` |
 | `DEPOTDOWNLOADER` | 已有 DepotDownloader 可执行文件路径（默认自动下载到数据目录 `tools/`） |
-| `AI_WS_URL` / `AI_ACCESS_TOKEN` | 下游 AI WebSocket 地址与 Access Token 初始值（也可在面板配置，保存到 `ai.config.json`） |
+| `AI_WS_URL` / `AI_ACCESS_TOKEN` | 下游 AI 正向 WebSocket 地址与 Access Token 初始值（面板配置写 `ai.config.json`） |
+| `AI_REVERSE_ENABLED` / `AI_REVERSE_PORT` | 下游 AI 反向 WebSocket 开关与端口（默认 18082；也可面板配置） |
+| `AI_REVERSE_TOKEN` | 下游 AI 反向 Token 初始值（配置里已有值则沿用；首次为空时自动生成） |
 
 完整环境变量与开发说明见 [README.dev.md](README.dev.md)。
 
@@ -107,7 +109,12 @@ curl -s http://127.0.0.1:18080/mcp \
 
 ## 下游 AI（WebSocket 双向）
 
-在面板「下游 AI（WebSocket 双向）」配置 AI 的 `ws://` / `wss://` 地址与可选 Access Token（`ai.config.json`；`AI_WS_URL` / `AI_ACCESS_TOKEN` 为初始值）。
+在面板「下游 AI（WebSocket 双向）」配置（`ai.config.json`；`AI_WS_URL` / `AI_ACCESS_TOKEN` / `AI_REVERSE_*` 为初始值）：
+
+- **正向 WebSocket**：本程序连接 AI 的 `ws://` / `wss://` 地址（+ 可选 Access Token）
+- **反向 WebSocket**：勾选启用并设置端口（默认 18082），下游 AI 连接 `ws://<主机>:<端口>/`，请求头 `Authorization: Bearer <反向 Token>` 或 URL `?access_token=<反向 Token>`
+- 正向和反向可同时开启；反向 Token 仅首次启动自动生成并保存，重启保持不变，可在面板手动重置（重置后旧 Token 立即失效）
+- 事件会转发给所有已连接的下游 AI 连接；AI 的动作经当前活跃 OneBot 连接执行
 
 - **群 @ 触发规则**（@ 信息默认排除）：
   - 仅 @ + 空格 / 无内容 → 本项目扫群 24h 缓存多码查询（不转发）
