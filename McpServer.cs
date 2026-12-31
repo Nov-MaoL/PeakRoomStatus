@@ -1,5 +1,6 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -134,7 +135,7 @@ namespace PeakRoomStatus
                             ["name"] = "peakroomstatus",
                             ["version"] = "1.0.0"
                         },
-                        ["instructions"] = "PEAK 房间码存活检测。调用 check_room_code 查询 8 位房间码（大写字母/数字）；code 也可传加密值 enc:<base64>（公钥 GET /api/crypto，RSA-OAEP-SHA256）。"
+                        ["instructions"] = "PEAK 房间码存活检测。调用 check_room_code 查询 8 位房间码（大写字母/数字）；code 也可传加密值 enc:<base64>（公钥 GET /api/crypto，RSA-OAEP-SHA256）。返回的 map/scene/biomes/variants 已按翻译表翻译（如 森蕈/海岸…），另有 mapRaw/sceneRaw/biomesRaw/variantsRaw 原文与 difficulty 中文难度。"
                     });
                 }
                 case "ping":
@@ -218,12 +219,17 @@ namespace PeakRoomStatus
                     ["full"] = res.Full,
                     ["maxPlayers"] = res.MaxPlayers,
                     ["ascent"] = res.HasAscent ? res.Ascent : (object?)null,
+                    ["difficulty"] = res.HasAscent ? res.DifficultyText : null,
                     ["customRun"] = res.HasRunSettings ? res.RunSettingsCustom : (object?)null,
-                    ["map"] = res.HasMap ? res.MapName : null,
-                    ["scene"] = res.HasScene ? res.SceneName : null,
+                    ["map"] = res.HasMap ? Translations.Translate(res.MapName) : null,
+                    ["mapRaw"] = res.HasMap ? res.MapName : null,
+                    ["scene"] = res.HasScene ? Translations.Translate(res.SceneName) : null,
+                    ["sceneRaw"] = res.HasScene ? res.SceneName : null,
                     ["rotationIndex"] = res.HasRotation ? res.RotationIndex : (object?)null,
-                    ["biomes"] = res.HasRotation ? res.Biomes : null,
-                    ["variants"] = res.HasRotation ? res.BiomeVariants : null,
+                    ["biomes"] = res.HasRotation ? res.Biomes.Select(Translations.Translate).ToArray() : null,
+                    ["biomesRaw"] = res.HasRotation ? res.Biomes : null,
+                    ["variants"] = res.HasRotation ? res.BiomeVariants.Select(Translations.Translate).ToArray() : null,
+                    ["variantsRaw"] = res.HasRotation ? res.BiomeVariants : null,
                     ["host"] = string.IsNullOrEmpty(res.HostName) ? null : res.HostName,
                     ["hostSteamId"] = string.IsNullOrEmpty(res.HostSteamId) ? null : res.HostSteamId,
                     ["playerNames"] = res.PlayerNames
