@@ -496,6 +496,27 @@ namespace PeakRoomStatus
         // 静态共享：正向 + 反向同时开启时，同一条事件可能从两条连接各来一次，也要只处理一次
         private static readonly object SeenLock = new();
         private static readonly HashSet<long> SeenMessages = new();
+        // 当前活跃的 OneBot 连接（正向/反向任一），供下游 AI 的 OneBot 动作回传使用
+        private static readonly ConcurrentDictionary<OneBotConnection, byte> LiveConnections = new();
+
+        internal static OneBotConnection? FindActive()
+        {
+            foreach (var c in LiveConnections.Keys)
+            {
+                try { if (c._ws.State == WebSocketState.Open) return c; } catch { }
+            }
+            return null;
+        }
+
+        internal async Task<JsonElement> InvokeActionAsync(string action, JsonElement? parameters)
+        {
+            var dict = new Dictionary<string, object?>();
+            if (parameters.HasValue && parameters.Value.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var p in parameters.Value.EnumerateObject()) dict[p.Name] = p.Value.Clone();
+            }
+            return await CallActionAsync(action, dict);
+        }
 
         private long _selfId;
         private int _echoSeq;
@@ -507,6 +528,7 @@ namespace PeakRoomStatus
         {
             var buffer = new byte[64 * 1024];
             var ms = new MemoryStream();
+            LiveConnections[this] = 0;
             try
             {
                 while (_ws.State == WebSocketState.Open && !_closed)
@@ -532,6 +554,7 @@ namespace PeakRoomStatus
             finally
             {
                 _closed = true;
+                LiveConnections.TryRemove(this, out _);
                 foreach (var kv in _pending)
                     kv.Value.TrySetException(new Exception("WebSocket 已断开"));
                 _pending.Clear();
@@ -579,6 +602,7 @@ namespace PeakRoomStatus
             long messageId = GetLong(root, "message_id");
             string text = ExtractText(root);
             string senderName = GetSenderName(root, userId);
+            string rawEvent = root.GetRawText();
 
             if (!MarkMessage(messageId)) return;   // 同一条消息重复推送只处理一次
 
@@ -591,7 +615,7 @@ namespace PeakRoomStatus
                 if (groupId == 0) return;
                 if (codes.Count > 0) OneBotCodeCache.Cache(isGroup: true, groupId, codes, userId, senderName, messageId);
                 if (!IsAtBot(root, selfId)) return;
-                _ = Task.Run(() => HandleGroupMentionAsync(groupId, userId, senderName, messageId, text));
+                _ = Task.Run(() => HandleGroupMentionAsync(groupId, userId, senderName, messageId, text, rawEvent));
             }
             else if (messageType == "private")
             {
@@ -674,7 +698,7 @@ namespace PeakRoomStatus
 
         // ---------- 群聊 @ 处理 ----------
 
-        private async Task HandleGroupMentionAsync(long groupId, long userId, string senderName, long messageId, string messageText)
+        private async Task HandleGroupMentionAsync(long groupId, long userId, string senderName, long messageId, string messageText, string rawEventJson)
         {
             await _handleLock.WaitAsync();
             try
@@ -685,6 +709,11 @@ namespace PeakRoomStatus
                 var directRefs = ExtractRoomCodes(messageText)
                     .Select(c => new CodeRef { Code = c, SenderId = userId, SenderName = senderName, MessageId = messageId }).ToList();
                 bool direct = directRefs.Count > 0;
+
+                // 被 @ 但没有合规房间码（包括 @ 后无内容/只有空格）→ 把完整 OneBot 事件 JSON 转发给下游 AI；
+                // 转发成功后不再走本程序的群缓存/查码回复；未配置或未连接则保持原逻辑
+                if (!direct && await AiBridge.TryForwardEventAsync(rawEventJson)) return;
+
                 var codeRefs = direct ? directRefs : SnapshotCodes(isGroup: true, groupId);
                 bool multi = !direct || codeRefs.Select(x => x.Code).Distinct().Count() > 1;
 

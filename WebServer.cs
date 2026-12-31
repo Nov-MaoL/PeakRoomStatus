@@ -119,6 +119,7 @@ namespace PeakRoomStatus
             if (Interlocked.Exchange(ref _servicesStarted, 1) != 0) return;
             Console.WriteLine("[libs] 游戏运行库就绪，启动预热与 OneBot");
             OneBotBridge.StartIfConfigured();
+            AiBridge.StartIfConfigured();
             _ = Task.Run(() => CheckService.WarmupAllAsync());
         }
 
@@ -266,6 +267,10 @@ namespace PeakRoomStatus
                 {
                     OneBotBridge.ResetReverseToken();
                     await WriteJsonAsync(ctx, OneBotBridge.GetState());
+                }
+                else if (path == "/api/ai" && (req.HttpMethod == "GET" || req.HttpMethod == "POST"))
+                {
+                    await HandleAiAsync(ctx);
                 }
                 else if (path == "/api/mcp" && (req.HttpMethod == "GET" || req.HttpMethod == "POST"))
                 {
@@ -934,6 +939,44 @@ namespace PeakRoomStatus
 
             OneBotBridge.UpdateConfig(url, token, clearToken, reverseEnabled, reversePort);
             await WriteJsonAsync(ctx, OneBotBridge.GetState());
+        }
+
+        // ---------- 下游 AI 配置 ----------
+
+        private static async Task HandleAiAsync(HttpListenerContext ctx)
+        {
+            if (ctx.Request.HttpMethod == "GET")
+            {
+                await WriteJsonAsync(ctx, AiBridge.GetState());
+                return;
+            }
+
+            var form = await ReadFormAsync(ctx);
+            string derr = "";
+            if (!TryField(form, "url", out string url, out derr) ||
+                !TryField(form, "token", out string token, out derr) ||
+                !TryField(form, "clear_token", out string clear, out derr))
+            {
+                await WriteJsonAsync(ctx, new { error = derr });
+                return;
+            }
+            url = url.Trim();
+            token = token.Trim();
+            clear = clear.Trim();
+            bool clearToken = clear == "1" || clear.Equals("true", StringComparison.OrdinalIgnoreCase);
+
+            if (url.Length > 0)
+            {
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                    (uri.Scheme != "ws" && uri.Scheme != "wss"))
+                {
+                    await WriteJsonAsync(ctx, new { error = "WebSocket 地址需为 ws:// 或 wss://" });
+                    return;
+                }
+            }
+
+            AiBridge.UpdateConfig(url, token, clearToken);
+            await WriteJsonAsync(ctx, AiBridge.GetState());
         }
 
         // ---------- 管理员 ----------

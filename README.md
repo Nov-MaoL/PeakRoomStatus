@@ -16,6 +16,7 @@ PEAK 房间码存活检测工具。
 - **查询队列与限流**：查询队列（查房并发数可配，默认 3）；Web 查询优先；账号冷却、群聊多码冷却、免排队 QQ 名单（插队、无冷却、不受群限制）；时间限制均可在面板配置
 - **安全**：首次启动设置管理员密码；面板提交字段使用 RSA-OAEP(SHA-256) 前端加密，密钥对持久化（`webcrypto_key.pem`，可手动重置）；API 密钥用于 MCP 与脚本调用（`apikey.txt`，可手动重置）；管理员登录按 IP 限流（1 分钟 5 次失败）
 - **OneBot 11**：正向 / 反向 WebSocket 可同时开启（跨连接消息去重）；群聊 @ 与私聊查码；24h 房间码缓存持久化（`code_cache.json`，重启不丢）；反向 Token 仅首次启动生成、重启保持不变、可手动重置；回复语句模板与占位符可在面板配置
+- **下游 AI WebSocket（双向）**：群聊被 @ 但没有合规房间码（包括 @ 后无内容或只有空格）时，把完整 OneBot 事件 JSON 原样转发给下游 AI；AI 可通过同一连接发送 OneBot 动作 JSON（如 `send_group_msg`），程序通过当前 OneBot 连接执行并返回响应
 - **MCP 服务**：`POST /mcp`，JSON-RPC 2.0，工具 `check_room_code`（需开启并使用 API 密钥）；返回人数、人数上限、难度、地图、场景、房主、玩家列表等
 - **Web 面板**：账号、OneBot、MCP、时间限制、免排队名单、翻译表、回复模板等均可在页面管理
 
@@ -49,7 +50,7 @@ docker run -d --name rc-web --restart unless-stopped --network host \
 3. 在「Steam 登录」中使用账号密码或二维码登录 Steam
 4. 在「查房间码」中查询 8 位房间码
 
-数据目录 `/data` 包含 `steam.session.json`、`accounts.json`、`admin.json`、`apikey.txt`、`settings.json`、`replies.json`、`onebot.config.json`、`dead_codes.json`、`code_cache.json`、`webcrypto_key.pem`、`bypass_qq.json`、`translations.json`（如有）、`libs/`（自动下载的官方 DLL 与 `game_libs.json`）、`tools/`（DepotDownloader）等，建议持久化挂载。
+数据目录 `/data` 包含 `steam.session.json`、`accounts.json`、`admin.json`、`apikey.txt`、`settings.json`、`replies.json`、`onebot.config.json`、`ai.config.json`、`dead_codes.json`、`code_cache.json`、`webcrypto_key.pem`、`bypass_qq.json`、`translations.json`（如有）、`libs/`（自动下载的官方 DLL 与 `game_libs.json`）、`tools/`（DepotDownloader）等，建议持久化挂载。
 
 ## 环境变量
 
@@ -65,6 +66,7 @@ docker run -d --name rc-web --restart unless-stopped --network host \
 | `ONEBOT_REVERSE_ENABLED` / `ONEBOT_REVERSE_PORT` | OneBot 11 反向 WebSocket 开关与端口（默认 18081；也可在面板配置） |
 | `ROOMCHECK_LIBS_DIR` | 官方 DLL 存放目录，默认数据目录下 `libs/` |
 | `DEPOTDOWNLOADER` | 已有 DepotDownloader 可执行文件路径（默认自动下载到数据目录 `tools/`） |
+| `AI_WS_URL` / `AI_ACCESS_TOKEN` | 下游 AI WebSocket 地址与 Access Token 初始值（也可在面板配置，保存到 `ai.config.json`） |
 
 完整环境变量与开发说明见 [README.dev.md](README.dev.md)。
 
@@ -102,6 +104,18 @@ curl -s http://127.0.0.1:18080/mcp \
 - 正向与反向可同时开启；反向 Token 仅首次启动自动生成并保存，重启保持不变，可在面板手动重置
 - 支持群聊 @ 与私聊查码；24h 房间码缓存持久化到 `code_cache.json`
 - 常用回复模板占位符：`{code}` `{PlayerNumber}`（当前/上限，如 `4/20`；未知为「未知」；满房为「满人」） `{players}` `{playersText}` `{maxPlayers}` `{maxPlayersText}` `{full}` `{difficulty}` `{ascent}` `{customRun}` `{runSettings}` `{map}` `{mapRaw}` `{scene}` `{sceneRaw}` `{biomes}` `{variants}` `{host}` `{hostName}` `{hostId}` `{playerNames}` `{senderName}` `{querierName}` `{reply}` `{at}` 等，完整说明见 Web 面板
+
+## 下游 AI（WebSocket 双向）
+
+在面板「下游 AI（WebSocket 双向）」配置 AI 的 `ws://` / `wss://` 地址与可选 Access Token（`ai.config.json`；`AI_WS_URL` / `AI_ACCESS_TOKEN` 为初始值）。
+
+- **转发条件**：群聊被 @ 且消息里**没有合规房间码**（包括 @ 后无内容或只有空格）时，把**完整 OneBot 事件 JSON 原样**通过 WebSocket 文本帧发给下游 AI；此时程序不再自行扫群缓存/回复。消息带合规房间码时照常查码，不转发。
+- **AI 回发**：AI 在同一条 WebSocket 上发送 OneBot 11 动作 JSON，例如：
+  ```json
+  {"action":"send_group_msg","params":{"group_id":123,"message":[{"type":"text","data":{"text":"回复"}}]},"echo":"ai-1"}
+  ```
+  程序通过当前活跃的 OneBot 连接（正向或反向）执行，并把 OneBot 的响应 JSON（`echo` 换成 AI 的 `echo`）发回 AI。
+- 下游 AI 未配置或未连接时，保持原查码/群缓存逻辑不变。
 
 ## 自动构建
 

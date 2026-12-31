@@ -114,6 +114,8 @@ docker exec rc-web dotnet PeakRoomStatus.dll --create P9TEST99 20
 | `ROOMCHECK_WEBCRYPTO_KEY_FILE` | RSA 私钥文件，默认同目录 `webcrypto_key.pem` |
 | `ROOMCHECK_LIBS_DIR` | 官方游戏 DLL 的运行期目录，默认数据目录 `libs/` |
 | `DEPOTDOWNLOADER` | 已有 DepotDownloader 可执行文件路径（不设则自动下载到数据目录 `tools/DepotDownloader-3.4.0/`） |
+| `AI_WS_URL` / `AI_ACCESS_TOKEN` | 下游 AI WebSocket 地址 / Access Token 初始值（面板配置写 `ai.config.json`，优先于环境变量） |
+| `AI_CONFIG_FILE` | 下游 AI 配置文件路径，默认数据目录 `ai.config.json` |
 | `ONEBOT_REVERSE_ENABLED` / `ONEBOT_REVERSE_PORT` | 反向 WebSocket 开关/端口默认值（也可面板配置，默认端口 18081） |
 | `ONEBOT_REVERSE_TOKEN` | 反向 Token 初始值（配置里已有 Token 时以配置为准；首次无值才自动生成） |
 
@@ -236,6 +238,17 @@ curl -s http://127.0.0.1:18080/mcp -H 'X-API-Key: <key>' -H 'Content-Type: appli
 - **OneBot 死码复检**：单码查询命中死码缓存 → 立即按 `SingleDead` 模板回复原文，同时后台 `CheckService.CheckAsync(code, ignoreDeadCache: true)` 静默复检；复活则自动清死码缓存并另发 `SingleAlive` 在线语句；多码查询同样在回复后后台复检其中所有死码，复活逐个补发在线语句；并发复检用 `RecheckingCodes` 去重
 - **首次 exit=1 复检**：`CheckService.CheckAsync` 对首次「房间不存在/已关闭」（exit 1）等 200ms 自动复检一次，两次都失败才记死码/返回不存在，避免主机刚建房/重建时的瞬时误判
 - **查询日志**：每次查询打印 `[check] HH:mm:ss code= region= acct= exit= overload= players= max= total= detail=…`；连接失败/异常/复检也有对应日志
+
+## 下游 AI WebSocket 双向桥（`AiBridge.cs`）
+
+- 配置：数据目录 `ai.config.json`（`url` 为空=停用；`token` 可选，连接时带 `Authorization: Bearer`），或环境变量 `AI_WS_URL` / `AI_ACCESS_TOKEN`；面板「下游 AI（WebSocket 双向）」可改（`GET/POST /api/ai`，管理员）
+- 本程序作为 WebSocket **客户端**连接下游 AI，自动重连（3 秒）
+- **触发转发**：`OneBotConnection.HandleGroupMentionAsync` 中 `directRefs = ExtractRoomCodes(messageText)` 为空（即被 @ 没有合规房间码；包括 @ 后无内容/只有空格）时调用 `AiBridge.TryForwardEventAsync(rawEventJson)`：
+  - 发送的是收到的**完整 OneBot 事件 JSON 原文**（单条 WebSocket 文本帧）
+  - 发送成功则直接返回：不再扫群缓存、不发群回复、不占用账号冷却；未配置/未连接/发送失败则回退原逻辑
+  - 带合规房间码的消息不转发，照常查码
+- **入站动作**：AI 发来 `{"action":"...","params":{...},"echo":...}` → `OneBotConnection.FindActive()` 取当前活跃连接（正向/反向均可）→ `InvokeActionAsync` 经 OneBot 发送并等待 echo 响应 → 响应 JSON 的 `echo` 替换为 AI 的 `echo` 后发回 AI；无活跃 OneBot 连接时返回 `{"status":"failed","retcode":503,...}`
+- 日志前缀 `[ai]`
 
 ## 风控 / 限流备忘
 
