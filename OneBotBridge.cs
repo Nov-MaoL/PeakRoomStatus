@@ -508,6 +508,15 @@ namespace PeakRoomStatus
             return null;
         }
 
+        internal static long GetKnownSelfId()
+        {
+            foreach (var c in LiveConnections.Keys)
+            {
+                try { long s = c._selfId; if (s > 0) return s; } catch { }
+            }
+            return 0;
+        }
+
         internal async Task<JsonElement> InvokeActionAsync(string action, JsonElement? parameters)
         {
             var dict = new Dictionary<string, object?>();
@@ -594,6 +603,7 @@ namespace PeakRoomStatus
             string messageType = GetString(root, "message_type");
             long selfId = GetLong(root, "self_id");
             if (selfId == 0) selfId = _selfId;
+            else _selfId = selfId;
             if (selfId == 0) return;
 
             long userId = GetLong(root, "user_id");

@@ -39,6 +39,7 @@ namespace PeakRoomStatus
         private static volatile bool _fwdConnected;
         private static volatile bool _revConnected;
         private static volatile string _lastError = "";
+        private static volatile string _selfIdCfg = "";
 
         private sealed class AiConn
         {
@@ -117,6 +118,7 @@ namespace PeakRoomStatus
             public bool ReverseEnabled;
             public int ReversePort = 18082;
             public string ReverseToken = "";
+            public string SelfId = "";
         }
 
         private static string ConfigFile
@@ -142,7 +144,8 @@ namespace PeakRoomStatus
                 Token = (Environment.GetEnvironmentVariable("AI_ACCESS_TOKEN") ?? "").Trim(),
                 ReverseEnabled = (Environment.GetEnvironmentVariable("AI_REVERSE_ENABLED") ?? "").Trim() == "1",
                 ReversePort = int.TryParse((Environment.GetEnvironmentVariable("AI_REVERSE_PORT") ?? "").Trim(), out int ep) && ep > 0 && ep <= 65535 ? ep : 18082,
-                ReverseToken = (Environment.GetEnvironmentVariable("AI_REVERSE_TOKEN") ?? "").Trim()
+                ReverseToken = (Environment.GetEnvironmentVariable("AI_REVERSE_TOKEN") ?? "").Trim(),
+                SelfId = (Environment.GetEnvironmentVariable("AI_SELF_ID") ?? "").Trim()
             };
             try
             {
@@ -159,6 +162,8 @@ namespace PeakRoomStatus
                         cfg.ReversePort = port;
                     if (root.TryGetProperty("reverseToken", out var rt) && rt.ValueKind == JsonValueKind.String)
                         cfg.ReverseToken = (rt.GetString() ?? "").Trim();
+                    if (root.TryGetProperty("selfId", out var si) && si.ValueKind == JsonValueKind.String)
+                        cfg.SelfId = (si.GetString() ?? "").Trim();
                 }
             }
             catch (Exception ex) { Console.WriteLine("[ai] 读取配置失败: " + ex.Message); }
@@ -178,7 +183,8 @@ namespace PeakRoomStatus
                     ["token"] = cfg.Token,
                     ["reverseEnabled"] = cfg.ReverseEnabled,
                     ["reversePort"] = cfg.ReversePort,
-                    ["reverseToken"] = cfg.ReverseToken
+                    ["reverseToken"] = cfg.ReverseToken,
+                    ["selfId"] = cfg.SelfId
                 };
                 File.WriteAllText(path, JsonSerializer.Serialize(d, new JsonSerializerOptions { WriteIndented = true }));
                 if (!OperatingSystem.IsWindows())
@@ -205,6 +211,7 @@ namespace PeakRoomStatus
             _reverseEnabled = cfg.ReverseEnabled;
             _reversePort = cfg.ReversePort;
             _reverseToken = cfg.ReverseToken;
+            _selfIdCfg = cfg.SelfId;
             _fwdConnected = false;
             _revConnected = false;
             _lastError = "";
@@ -245,6 +252,10 @@ namespace PeakRoomStatus
                 {
                     ws = new ClientWebSocket();
                     if (token.Length > 0) ws.Options.SetRequestHeader("Authorization", "Bearer " + token);
+                    // OneBot v11 反向 WS 握手头（AstrBot aiocqhttp 等服务端要求 X-Self-ID / X-Client-Role）
+                    string selfId = await ResolveSelfIdAsync(ct);
+                    ws.Options.SetRequestHeader("X-Self-ID", selfId);
+                    ws.Options.SetRequestHeader("X-Client-Role", "Universal");
                     using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     connectCts.CancelAfter(TimeSpan.FromSeconds(15));
                     await ws.ConnectAsync(new Uri(url), connectCts.Token);
@@ -286,6 +297,18 @@ namespace PeakRoomStatus
                 if (ct.IsCancellationRequested) break;
                 try { await Task.Delay(3000, ct); } catch { break; }
             }
+        }
+
+        private static async Task<string> ResolveSelfIdAsync(CancellationToken ct)
+        {
+            long sid = OneBotConnection.GetKnownSelfId();
+            for (int i = 0; i < 30 && sid <= 0 && !ct.IsCancellationRequested; i++)
+            {
+                try { await Task.Delay(100, ct); } catch { break; }
+                sid = OneBotConnection.GetKnownSelfId();
+            }
+            if (sid <= 0) long.TryParse((_selfIdCfg ?? "").Trim(), out sid);
+            return sid > 0 ? sid.ToString() : "0";
         }
 
         // ---------- 反向 WS 服务端 ----------
